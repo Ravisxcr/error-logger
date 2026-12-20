@@ -1,450 +1,492 @@
-// Package store keeps captured events in memory (for the dashboard) and
-// persists them to an append-only JSONL file on disk (so a restart doesn't
-// lose history during a dev session).
+// Package store persists captured Sentry events with GORM, using a schema
+// modelled on Sentry's own (see models.go): issues are sentry_groupedmessage
+// rows found through sentry_grouphash, occurrences are sentry_message rows,
+// and users, tags, releases, environments and activity have Sentry's tables.
+//
+// SQLite is pure Go (no CGO), so the server stays a single executable. A
+// revision counter in sentry_option lets the live-update stream notice writes.
 package store
 
 import (
-	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
-	"sync"
+	"strconv"
+	"strings"
 	"time"
 
-	"github.com/ravisxcr/error-logger/internal/sentryevent"
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
+
+	"github.com/ravisxcr/error-logger/internal/sentry"
 )
 
-// Captured is one stored event, either a full error/message event or a
-// lighter-weight record for envelope item types we don't fully model.
-type Captured struct {
-	ID         string             `json:"id"`
-	ProjectID  string             `json:"project_id"`
-	Kind       string             `json:"kind"` // "event", "transaction", "session", etc.
-	ReceivedAt time.Time          `json:"received_at"`
-	LastSeen   time.Time          `json:"last_seen"`
-	Count      int                `json:"count"`
-	GroupKey   string             `json:"group_key,omitempty"` // empty means "don't dedupe this"
-	Event      *sentryevent.Event `json:"event,omitempty"`
+// ErrNotFound is returned when an issue or event does not exist.
+var ErrNotFound = errors.New("not found")
+
+// Options tunes retention.
+type Options struct {
+	// MaxIssues is how many issues are retained; the least recently seen are
+	// evicted first. Zero means 1000.
+	MaxIssues int
+	// MaxEventsPerIssue caps the stored occurrences per issue. Zero means 100.
+	MaxEventsPerIssue int
 }
 
-// Store holds a bounded in-memory history plus a durable JSONL log.
 type Store struct {
-	mu       sync.RWMutex
-	items    []Captured     // newest last
-	byID     map[string]int // id -> slice index
-	byGroup  map[string]int // projectID:groupKey -> slice index
-	capacity int
-	file     *os.File
+	db   *gorm.DB
+	opts Options
 }
 
-// Open creates (or appends to) dataDir/events.jsonl and returns a Store
-// with the given in-memory capacity.
-func Open(dataDir string, capacity int) (*Store, error) {
+// Open opens (creating and migrating if needed) dataDir/error-logger.db.
+func Open(dataDir string, opts Options) (*Store, error) {
+	if opts.MaxIssues <= 0 {
+		opts.MaxIssues = 1000
+	}
+	if opts.MaxEventsPerIssue <= 0 {
+		opts.MaxEventsPerIssue = 100
+	}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("create data dir: %w", err)
 	}
-
-	path := filepath.Join(dataDir, "events.jsonl")
-	s := &Store{
-		byID:     make(map[string]int),
-		byGroup:  make(map[string]int),
-		capacity: capacity,
-	}
-	if err := s.replay(path); err != nil {
-		return nil, fmt.Errorf("replay events log: %w", err)
-	}
-
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	dsn := filepath.ToSlash(filepath.Join(dataDir, "error-logger.db")) +
+		"?_pragma=journal_mode(DELETE)&_pragma=busy_timeout(10000)&_pragma=foreign_keys(ON)&_txlock=immediate"
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+		// Store UTC so text timestamps sort chronologically.
+		NowFunc:                func() time.Time { return time.Now().UTC() },
+		TranslateError:         true,
+		SkipDefaultTransaction: true,
+	})
 	if err != nil {
-		return nil, fmt.Errorf("open events log: %w", err)
+		return nil, fmt.Errorf("open database: %w", err)
 	}
-	s.file = file
+	s := &Store{db: db, opts: opts}
+	if err := s.migrate(); err != nil {
+		s.Close()
+		return nil, err
+	}
 	return s, nil
 }
 
-// replay reads an existing events.jsonl (if any) and feeds each line back
-// through the in-memory merge logic without re-appending to the file.
-func (s *Store) replay(path string) error {
-	file, err := os.Open(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
+func (s *Store) Close() error {
+	sqlDB, err := s.db.DB()
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
-		}
-		var capturedEvent Captured
-		if err := json.Unmarshal(line, &capturedEvent); err != nil {
-			continue
-		}
-		s.insert(capturedEvent)
-	}
-	return scanner.Err()
+	return sqlDB.Close()
 }
 
-func (s *Store) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.file != nil {
-		return s.file.Close()
+func (s *Store) migrate() error {
+	legacy := s.db.Migrator().HasTable("issues")
+	if err := s.db.AutoMigrate(allModels()...); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	if err := s.db.Clauses(clause.OnConflict{DoNothing: true}).
+		Create(&Option{Key: revisionKey, LastUpdated: time.Now().UTC()}).Error; err != nil {
+		return fmt.Errorf("seed options: %w", err)
+	}
+	// Older versions turned every envelope item type into an issue; Sentry
+	// doesn't, and those rows carried no payload, so they're dropped.
+	if err := s.db.Where("type = ?", groupTypeLegacyOther).Delete(&Group{}).Error; err != nil {
+		return fmt.Errorf("remove non-event issues: %w", err)
+	}
+	if legacy {
+		return s.importLegacy()
 	}
 	return nil
 }
 
-// Add records a captured event. If it belongs to an existing issue group,
-// its in-memory occurrence count is incremented and bumped to the newest slot.
-// The raw incoming event is always written to disk to preserve occurrence history.
-func (s *Store) Add(capturedEvent Captured) (Captured, bool, error) {
-	if capturedEvent.Count == 0 {
-		capturedEvent.Count = 1
-	}
-	if capturedEvent.LastSeen.IsZero() {
-		capturedEvent.LastSeen = capturedEvent.ReceivedAt
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Persist the actual incoming occurrence line to the log
-	if err := s.appendLine(capturedEvent); err != nil {
-		return capturedEvent, false, err
-	}
-
-	stored, isNew := s.insert(capturedEvent)
-	return stored, isNew, nil
+// Occurrence is one incoming item to record.
+type Occurrence struct {
+	ProjectID  string // the DSN project ID (Project.Slug)
+	PublicKey  string // the DSN public key, when known
+	Kind       string // "event" or "transaction"
+	EventID    string
+	ReceivedAt time.Time
+	Event      *sentry.Event // required
 }
 
-// compositeGroupKey guarantees per-project isolation for issue grouping.
-func compositeGroupKey(projectID, groupKey string) string {
-	if groupKey == "" {
-		return ""
-	}
-	return projectID + "\x00" + groupKey
+// ErrNoEvent is returned by Record for an occurrence without an event payload.
+var ErrNoEvent = errors.New("occurrence has no event payload")
+
+// Issue is the API view of a Group.
+type Issue struct {
+	ID            string    `json:"id"`
+	ShortID       string    `json:"shortId"`
+	ProjectID     string    `json:"projectId"`
+	Kind          string    `json:"kind"`
+	Level         string    `json:"level"`
+	Status        string    `json:"status"`
+	Substatus     string    `json:"substatus,omitempty"`
+	Title         string    `json:"title"`
+	Culprit       string    `json:"culprit,omitempty"`
+	Platform      string    `json:"platform,omitempty"`
+	Logger        string    `json:"logger,omitempty"`
+	Environment   string    `json:"environment,omitempty"`
+	Release       string    `json:"release,omitempty"`
+	FirstRelease  string    `json:"firstRelease,omitempty"`
+	Handled       *bool     `json:"handled,omitempty"`
+	Count         int       `json:"count"`
+	Users         int       `json:"users"`
+	FirstSeen     time.Time `json:"firstSeen"`
+	LastSeen      time.Time `json:"lastSeen"`
+	LatestEventID string    `json:"latestEventId"`
+	Trend         []int     `json:"trend"` // hourly occurrences, last 24h, oldest first
 }
 
-// insert merges capturedEvent into in-memory items. Callers must hold s.mu.
-func (s *Store) insert(capturedEvent Captured) (Captured, bool) {
-	compKey := compositeGroupKey(capturedEvent.ProjectID, capturedEvent.GroupKey)
-	if compKey != "" {
-		if index, ok := s.byGroup[compKey]; ok {
-			existing := s.items[index]
-			existing.Count += capturedEvent.Count
-			existing.LastSeen = capturedEvent.LastSeen
-			// Keep the latest payload/stack trace snapshot in memory for UI inspection
-			if capturedEvent.Event != nil {
-				existing.Event = capturedEvent.Event
-			}
-
-			// Move to newest (end of slice)
-			s.items = append(s.items[:index], s.items[index+1:]...)
-			s.items = append(s.items, existing)
-			s.reindex()
-			return existing, false
-		}
+// Record stores an occurrence the way Sentry's ingest pipeline does: compute
+// the grouping hash, find or create the issue, store the event, then update
+// users, tags, releases, environments and activity. Re-sent events (same
+// event ID within a project) are acknowledged without being counted twice.
+func (s *Store) Record(ctx context.Context, occ Occurrence) (Issue, bool, error) {
+	if occ.Event == nil {
+		return Issue{}, false, ErrNoEvent
 	}
-
-	s.items = append(s.items, capturedEvent)
-	if len(s.items) > s.capacity {
-		evictCount := len(s.items) - s.capacity
-		// Zero out evicted elements before slicing so GC can reclaim pointers immediately
-		for i := 0; i < evictCount; i++ {
-			s.items[i] = Captured{}
-		}
-		s.items = s.items[evictCount:]
+	if occ.ReceivedAt.IsZero() {
+		occ.ReceivedAt = time.Now()
 	}
-	s.reindex()
-	return capturedEvent, true
-}
-
-// reindex rebuilds byID and byGroup indexes.
-func (s *Store) reindex() {
-	s.byID = make(map[string]int, len(s.items))
-	s.byGroup = make(map[string]int, len(s.items))
-	for index, item := range s.items {
-		s.byID[item.ID] = index
-		if key := compositeGroupKey(item.ProjectID, item.GroupKey); key != "" {
-			s.byGroup[key] = index
-		}
-	}
-}
-
-func (s *Store) appendLine(capturedEvent Captured) error {
-	line, err := json.Marshal(capturedEvent)
+	now := occ.ReceivedAt.UTC()
+	d := describe(occ)
+	b, err := json.Marshal(occ.Event)
 	if err != nil {
-		return fmt.Errorf("marshal event: %w", err)
+		return Issue{}, false, fmt.Errorf("marshal event: %w", err)
 	}
-	line = append(line, '\n')
-	if _, err := s.file.Write(line); err != nil {
-		return fmt.Errorf("write event log: %w", err)
-	}
-	return nil
-}
+	payload := string(b)
 
-// List returns captured events, newest first.
-func (s *Store) List() []Captured {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	events := make([]Captured, len(s.items))
-	for index, item := range s.items {
-		events[len(s.items)-1-index] = item
-	}
-	return events
-}
-
-// Get looks up a single captured event by ID.
-func (s *Store) Get(id string) (Captured, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	index, ok := s.byID[id]
-	if !ok {
-		return Captured{}, false
-	}
-	return s.items[index], true
-}
-
-// Count returns the number of events currently held in memory.
-func (s *Store) Count() int {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return len(s.items)
-}
-
-// ProjectSummary aggregates the issues captured for a single project.
-type ProjectSummary struct {
-	ProjectID string
-	Issues    int
-	Events    int
-	LastSeen  time.Time
-}
-
-// Projects returns a summary per distinct project ID, most recently seen first.
-func (s *Store) Projects() []ProjectSummary {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-
-	byProject := make(map[string]*ProjectSummary)
-	var order []string
-	for _, item := range s.items {
-		summary, ok := byProject[item.ProjectID]
-		if !ok {
-			summary = &ProjectSummary{ProjectID: item.ProjectID}
-			byProject[item.ProjectID] = summary
-			order = append(order, item.ProjectID)
-		}
-		summary.Issues++
-		summary.Events += item.Count
-		if item.LastSeen.After(summary.LastSeen) {
-			summary.LastSeen = item.LastSeen
-		}
-	}
-
-	summaries := make([]ProjectSummary, len(order))
-	for index, id := range order {
-		summaries[index] = *byProject[id]
-	}
-	sort.Slice(summaries, func(i, j int) bool { return summaries[i].LastSeen.After(summaries[j].LastSeen) })
-	return summaries
-}
-
-// ListByProject returns captured events for a single project, newest first.
-func (s *Store) ListByProject(projectID string) []Captured {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var events []Captured
-	for index := len(s.items) - 1; index >= 0; index-- {
-		if s.items[index].ProjectID == projectID {
-			events = append(events, s.items[index])
-		}
-	}
-	return events
-}
-
-// DeleteEvent removes a single captured row by ID.
-func (s *Store) DeleteEvent(id string) (bool, error) {
-	deletedCount, err := s.DeleteEvents([]string{id})
-	return deletedCount > 0, err
-}
-
-// DeleteEvents removes captured events matching eventIDs or their associated groups.
-func (s *Store) DeleteEvents(eventIDs []string) (int, error) {
-	idSet := make(map[string]bool, len(eventIDs))
-	for _, id := range eventIDs {
-		idSet[id] = true
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Find any project+group pairings associated with these IDs to ensure full issue deletion
-	groupSet := make(map[string]bool)
-	for _, item := range s.items {
-		if idSet[item.ID] && item.GroupKey != "" {
-			groupSet[compositeGroupKey(item.ProjectID, item.GroupKey)] = true
-		}
-	}
-
-	keptEvents := s.items[:0]
-	removedCount := 0
-	for _, item := range s.items {
-		isTarget := idSet[item.ID] || (item.GroupKey != "" && groupSet[compositeGroupKey(item.ProjectID, item.GroupKey)])
-		if isTarget {
-			removedCount++
-			continue
-		}
-		keptEvents = append(keptEvents, item)
-	}
-
-	// Zero out vacated slice elements
-	for i := len(keptEvents); i < len(s.items); i++ {
-		s.items[i] = Captured{}
-	}
-	s.items = keptEvents
-	s.reindex()
-
-	if removedCount == 0 {
-		return 0, nil
-	}
-
-	err := s.rewriteLogStream(func(c Captured) bool {
-		if idSet[c.ID] {
-			return false
-		}
-		if c.GroupKey != "" && groupSet[compositeGroupKey(c.ProjectID, c.GroupKey)] {
-			return false
-		}
-		return true
-	})
-	if err != nil {
-		return removedCount, err
-	}
-	return removedCount, nil
-}
-
-// DeleteProject removes every captured row for projectID.
-func (s *Store) DeleteProject(projectID string) (int, error) {
-	return s.DeleteProjects([]string{projectID})
-}
-
-// DeleteProjects removes every captured row whose project ID is in projectIDs.
-func (s *Store) DeleteProjects(projectIDs []string) (int, error) {
-	set := make(map[string]bool, len(projectIDs))
-	for _, id := range projectIDs {
-		set[id] = true
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	keptEvents := s.items[:0]
-	removedCount := 0
-	for _, item := range s.items {
-		if set[item.ProjectID] {
-			removedCount++
-			continue
-		}
-		keptEvents = append(keptEvents, item)
-	}
-
-	for i := len(keptEvents); i < len(s.items); i++ {
-		s.items[i] = Captured{}
-	}
-	s.items = keptEvents
-	s.reindex()
-
-	if removedCount == 0 {
-		return 0, nil
-	}
-
-	err := s.rewriteLogStream(func(c Captured) bool {
-		return !set[c.ProjectID]
-	})
-	if err != nil {
-		return removedCount, err
-	}
-	return removedCount, nil
-}
-
-// rewriteLogStream streams the existing log file through a filter into a temporary
-// file line-by-line, avoiding loading the entire file into memory. Callers must hold s.mu.
-func (s *Store) rewriteLogStream(keep func(Captured) bool) error {
-	path := s.file.Name()
-
-	if err := s.file.Close(); err != nil {
-		return fmt.Errorf("close current log: %w", err)
-	}
-
-	tmpPath := path + ".tmp"
-	rewriteErr := func() error {
-		inputFile, err := os.Open(path)
-		if errors.Is(err, os.ErrNotExist) {
-			return nil
-		}
+	var group Group
+	isNew := false
+	err = s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		project, err := s.project(tx, occ.ProjectID, d.platform, now)
 		if err != nil {
 			return err
 		}
-		defer inputFile.Close()
+		if occ.PublicKey != "" {
+			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&ProjectKey{
+				ProjectID: project.ID, PublicKey: occ.PublicKey, Label: "Default", DateAdded: now,
+			}).Error; err != nil {
+				return err
+			}
+		}
 
-		outputFile, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+		// Duplicate delivery (SDK retry) of an event we already have.
+		var existing Event
+		err = tx.Select("group_id").Where("project_id = ? AND event_id = ?", project.ID, occ.EventID).Take(&existing).Error
+		if err == nil {
+			return tx.Preload("Project").Preload("FirstRelease").Take(&group, existing.GroupID).Error
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+
+		release, err := s.release(tx, project.ID, d.release)
 		if err != nil {
 			return err
 		}
-		defer outputFile.Close()
-
-		writer := bufio.NewWriter(outputFile)
-		scanner := bufio.NewScanner(inputFile)
-		scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
-
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			if len(line) == 0 {
-				continue
-			}
-			var capturedEvent Captured
-			if err := json.Unmarshal(line, &capturedEvent); err != nil {
-				continue
-			}
-			if keep(capturedEvent) {
-				if _, err := writer.Write(line); err != nil {
-					return err
-				}
-				if err := writer.WriteByte('\n'); err != nil {
-					return err
-				}
-			}
-		}
-		if err := scanner.Err(); err != nil {
+		env, err := s.environment(tx, project.ID, d.environment)
+		if err != nil {
 			return err
 		}
-		return writer.Flush()
-	}()
+		user, err := s.eventUser(tx, project.ID, occ.Event, now)
+		if err != nil {
+			return err
+		}
 
-	if rewriteErr != nil {
-		// Reopen original file on failure
-		s.file, _ = os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-		_ = os.Remove(tmpPath)
-		return fmt.Errorf("stream rewrite failed: %w", rewriteErr)
-	}
+		hash := groupHash(d, occ)
+		var gh GroupHash
+		err = tx.Where("project_id = ? AND hash = ?", project.ID, hash).Take(&gh).Error
+		switch {
+		case errors.Is(err, gorm.ErrRecordNotFound):
+			isNew = true
+			if group, err = s.createGroup(tx, project, d, release, now, occ.EventID); err != nil {
+				return err
+			}
+			if err := tx.Create(&GroupHash{ProjectID: project.ID, Hash: hash, GroupID: group.ID, DateAdded: now}).Error; err != nil {
+				return err
+			}
+		case err != nil:
+			return err
+		default:
+			if err := tx.Take(&group, gh.GroupID).Error; err != nil {
+				return err
+			}
+			if err := s.updateGroup(tx, &group, d, now, occ.EventID); err != nil {
+				return err
+			}
+		}
 
-	if err := os.Rename(tmpPath, path); err != nil {
-		s.file, _ = os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-		return fmt.Errorf("replace events log: %w", err)
-	}
+		ev := Event{
+			GroupID: group.ID, EventID: occ.EventID, ProjectID: project.ID, Message: d.title,
+			Platform: d.platform, Datetime: now, Data: &payload,
+		}
+		if user != nil {
+			ev.EventUserID = &user.ID
+		}
+		if err := tx.Create(&ev).Error; err != nil {
+			return fmt.Errorf("insert event: %w", err)
+		}
+		// Attachments and user reports may arrive before their event.
+		if err := linkToGroup(tx, project.ID, occ.EventID, group.ID); err != nil {
+			return err
+		}
 
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+		if err := s.recordTags(tx, &group, eventTags(occ.Event, d, user), now); err != nil {
+			return err
+		}
+		if err := s.recordReleaseEnv(tx, &group, release, env, d.environment, now); err != nil {
+			return err
+		}
+		if err := s.retain(tx, group.ID, isNew); err != nil {
+			return err
+		}
+		if err := bumpRevision(tx); err != nil {
+			return err
+		}
+		return tx.Preload("Project").Preload("FirstRelease").Take(&group, group.ID).Error
+	})
 	if err != nil {
-		return fmt.Errorf("reopen events log: %w", err)
+		return Issue{}, false, err
 	}
-	s.file = file
+	issue := toIssue(group)
+	issues := []Issue{issue}
+	if err := s.attachStats(ctx, issues, time.Now()); err != nil {
+		return Issue{}, false, err
+	}
+	return issues[0], isNew, nil
+}
+
+func (s *Store) project(tx *gorm.DB, slug, platform string, now time.Time) (Project, error) {
+	p := Project{Slug: slug, Name: "Project " + slug, Platform: platform, FirstEvent: &now, DateAdded: now}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&p).Error; err != nil {
+		return p, err
+	}
+	if err := tx.Where("slug = ?", slug).Take(&p).Error; err != nil {
+		return p, err
+	}
+	if p.Platform == "" && platform != "" {
+		p.Platform = platform
+		if err := tx.Model(&p).Update("platform", platform).Error; err != nil {
+			return p, err
+		}
+	}
+	return p, nil
+}
+
+func (s *Store) release(tx *gorm.DB, projectID int64, version string) (*Release, error) {
+	if version == "" {
+		return nil, nil
+	}
+	r := Release{Version: version, DateAdded: time.Now().UTC()}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&r).Error; err != nil {
+		return nil, err
+	}
+	if err := tx.Where("version = ?", version).Take(&r).Error; err != nil {
+		return nil, err
+	}
+	err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&ReleaseProject{ProjectID: projectID, ReleaseID: r.ID}).Error
+	return &r, err
+}
+
+func (s *Store) environment(tx *gorm.DB, projectID int64, name string) (*Environment, error) {
+	if name == "" {
+		return nil, nil
+	}
+	e := Environment{Name: name, DateAdded: time.Now().UTC()}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&e).Error; err != nil {
+		return nil, err
+	}
+	if err := tx.Where("name = ?", name).Take(&e).Error; err != nil {
+		return nil, err
+	}
+	err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&EnvironmentProject{ProjectID: projectID, EnvironmentID: e.ID}).Error
+	return &e, err
+}
+
+func (s *Store) eventUser(tx *gorm.DB, projectID int64, ev *sentry.Event, now time.Time) (*EventUser, error) {
+	u := newEventUser(projectID, ev, now)
+	if u == nil {
+		return nil, nil
+	}
+	if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(u).Error; err != nil {
+		return nil, err
+	}
+	err := tx.Where("project_id = ? AND hash = ?", projectID, u.Hash).Take(u).Error
+	return u, err
+}
+
+func (s *Store) createGroup(tx *gorm.DB, project Project, d description, release *Release, now time.Time, eventID string) (Group, error) {
+	var counter ProjectCounter
+	if err := tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "project_id"}},
+		DoUpdates: clause.Assignments(map[string]any{"value": gorm.Expr("value + 1")}),
+	}).Create(&ProjectCounter{ProjectID: project.ID, Value: 1}).Error; err != nil {
+		return Group{}, err
+	}
+	if err := tx.Where("project_id = ?", project.ID).Take(&counter).Error; err != nil {
+		return Group{}, err
+	}
+	g := Group{
+		ProjectID: project.ID, Logger: d.logger, Level: d.level, Message: d.title, Culprit: truncate(d.culprit, 200),
+		Platform: d.platform, Status: StatusUnresolved, Substatus: SubstatusNew, TimesSeen: 1,
+		FirstSeen: now, LastSeen: now, ActiveAt: &now, ShortID: counter.Value, Type: d.groupType,
+		Data: GroupData{Metadata: d.metadata(eventID)},
+	}
+	if release != nil {
+		g.FirstReleaseID = &release.ID
+		if err := tx.Model(&ReleaseProject{}).Where("project_id = ? AND release_id = ?", project.ID, release.ID).
+			Update("new_groups", gorm.Expr("new_groups + 1")).Error; err != nil {
+			return g, err
+		}
+	}
+	if err := tx.Create(&g).Error; err != nil {
+		return g, fmt.Errorf("create group: %w", err)
+	}
+	return g, tx.Create(&Activity{ProjectID: project.ID, GroupID: g.ID, Type: ActivityFirstSeen, Datetime: now}).Error
+}
+
+func (s *Store) updateGroup(tx *gorm.DB, g *Group, d description, now time.Time, eventID string) error {
+	updates := map[string]any{
+		"times_seen": gorm.Expr("times_seen + 1"),
+		"level":      d.level,
+		"message":    d.title,
+		"culprit":    truncate(d.culprit, 200),
+		"platform":   d.platform,
+		"data":       GroupData{Metadata: d.metadata(eventID)},
+	}
+	if now.After(g.LastSeen) {
+		updates["last_seen"] = now
+	}
+	switch {
+	case g.Status == StatusResolved:
+		// A resolved issue that happens again has regressed.
+		updates["status"] = StatusUnresolved
+		updates["substatus"] = SubstatusRegressed
+		updates["resolved_at"] = nil
+		updates["active_at"] = now
+		if err := tx.Create(&Activity{ProjectID: g.ProjectID, GroupID: g.ID, Type: ActivitySetRegression, Datetime: now,
+			Data: map[string]any{"event_id": eventID}}).Error; err != nil {
+			return err
+		}
+	case g.Status == StatusUnresolved && g.Substatus == SubstatusNew && now.Sub(g.FirstSeen) > 7*24*time.Hour:
+		updates["substatus"] = SubstatusOngoing
+	}
+	return tx.Model(g).Updates(updates).Error
+}
+
+func (s *Store) recordTags(tx *gorm.DB, g *Group, tags map[string]string, now time.Time) error {
+	for k, v := range tags {
+		if k == "" || v == "" {
+			continue
+		}
+		row := GroupTagValue{ProjectID: g.ProjectID, GroupID: g.ID, Key: truncate(k, 32), Value: truncate(v, 200),
+			TimesSeen: 1, FirstSeen: now, LastSeen: now}
+		if err := tx.Clauses(clause.OnConflict{
+			Columns: []clause.Column{{Name: "group_id"}, {Name: "key"}, {Name: "value"}},
+			DoUpdates: clause.Assignments(map[string]any{
+				"times_seen": gorm.Expr("times_seen + 1"),
+				"last_seen":  now,
+			}),
+		}).Create(&row).Error; err != nil {
+			return fmt.Errorf("tag %s: %w", k, err)
+		}
+	}
 	return nil
+}
+
+func (s *Store) recordReleaseEnv(tx *gorm.DB, g *Group, release *Release, env *Environment, envName string, now time.Time) error {
+	if release != nil {
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "group_id"}, {Name: "release_id"}, {Name: "environment"}},
+			DoUpdates: clause.Assignments(map[string]any{"last_seen": now}),
+		}).Create(&GroupRelease{ProjectID: g.ProjectID, GroupID: g.ID, ReleaseID: release.ID, Environment: envName,
+			FirstSeen: now, LastSeen: now}).Error; err != nil {
+			return err
+		}
+	}
+	if env != nil {
+		ge := GroupEnvironment{GroupID: g.ID, EnvironmentID: env.ID}
+		if release != nil {
+			ge.FirstReleaseID = &release.ID
+		}
+		if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&ge).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// retain trims an issue's stored occurrences and, when an issue was created,
+// evicts the least recently seen issues beyond the limit.
+func (s *Store) retain(tx *gorm.DB, groupID int64, isNew bool) error {
+	keep := tx.Model(&Event{}).Select("id").Where("group_id = ?", groupID).
+		Order("datetime DESC, id DESC").Limit(s.opts.MaxEventsPerIssue)
+	if err := tx.Where("group_id = ? AND id NOT IN (?)", groupID, keep).Delete(&Event{}).Error; err != nil {
+		return fmt.Errorf("trim events: %w", err)
+	}
+	// Attachments go with their event; user reports are kept, as in Sentry.
+	if err := tx.Where("group_id = ? AND event_id NOT IN (?)", groupID,
+		tx.Model(&Event{}).Select("event_id").Where("group_id = ?", groupID)).Delete(&EventAttachment{}).Error; err != nil {
+		return fmt.Errorf("trim attachments: %w", err)
+	}
+	if !isNew {
+		return nil
+	}
+	stale := tx.Model(&Group{}).Select("id").Order("last_seen DESC, id DESC").Limit(-1).Offset(s.opts.MaxIssues)
+	if err := tx.Where("id IN (?)", stale).Delete(&Group{}).Error; err != nil {
+		return fmt.Errorf("evict issues: %w", err)
+	}
+	return nil
+}
+
+// Revision returns a number that increases on every write.
+func (s *Store) Revision(ctx context.Context) (int64, error) {
+	var o Option
+	err := s.db.WithContext(ctx).Where("key = ?", revisionKey).Take(&o).Error
+	return o.Value, err
+}
+
+func bumpRevision(tx *gorm.DB) error {
+	return tx.Model(&Option{}).Where("key = ?", revisionKey).
+		Updates(map[string]any{"value": gorm.Expr("value + 1"), "last_updated": time.Now().UTC()}).Error
+}
+
+func toIssue(g Group) Issue {
+	md := g.Data.Metadata
+	i := Issue{
+		ID: strconv.FormatInt(g.ID, 10), Kind: md.Kind, Level: levelName(g.Level), Status: statusName(g.Status),
+		Substatus: substatusName(g.Substatus), Title: md.Title, Culprit: g.Culprit, Platform: g.Platform,
+		Logger: g.Logger, Environment: md.Environment, Release: md.Release, Handled: md.Handled,
+		Count: g.TimesSeen, FirstSeen: g.FirstSeen, LastSeen: g.LastSeen, LatestEventID: md.LatestEventID,
+	}
+	if i.Title == "" {
+		i.Title = g.Message
+	}
+	if g.Project != nil {
+		i.ProjectID = g.Project.Slug
+		i.ShortID = strings.ToUpper(g.Project.Slug) + "-" + base32Encode(g.ShortID)
+	}
+	if g.FirstRelease != nil {
+		i.FirstRelease = g.FirstRelease.Version
+	}
+	return i
+}
+
+func truncate(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+// parseID converts an API issue ID; malformed IDs simply match nothing.
+func parseID(id string) int64 {
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return -1
+	}
+	return n
 }

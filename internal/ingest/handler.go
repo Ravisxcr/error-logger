@@ -1,212 +1,342 @@
-// Package ingest implements the Sentry-compatible ingestion endpoints:
-// the modern envelope endpoint and the legacy store endpoint. Both are
-// enough for the Python `sentry_sdk` client to talk to this server as if
-// it were sentry.io.
+// Package ingest implements the Sentry-compatible ingestion endpoints (the
+// envelope endpoint and the legacy store endpoint), so any official Sentry
+// SDK can report here just by pointing its DSN at this server.
 package ingest
 
 import (
-	"compress/gzip"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
-	"io"
-	"log"
+	"errors"
+	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
-	"github.com/ravisxcr/error-logger/internal/envelope"
-	"github.com/ravisxcr/error-logger/internal/sentryevent"
+	"github.com/ravisxcr/error-logger/internal/sentry"
 	"github.com/ravisxcr/error-logger/internal/store"
 )
 
-// Printer is anything that can render a captured event as it arrives
-// (satisfied by console.Print). isNew reports whether this is the first
-// occurrence of the underlying error or a repeat that bumped an existing
-// entry's count.
-type Printer func(capturedEvent store.Captured, isNew bool)
+// MaxBodyBytes bounds both the raw and the decompressed request body.
+const MaxBodyBytes = 32 << 20
+
+// Printer renders an occurrence as it arrives (see console.Print).
+type Printer func(issue store.Issue, ev *sentry.Event, isNew bool)
 
 type Handler struct {
 	Store  *store.Store
-	Print  Printer
-	Logger *log.Logger
+	Print  Printer // optional
+	Logger *slog.Logger
 }
 
-// RegisterRoutes wires the ingestion endpoints onto mux.
-func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
-	mux.HandleFunc("POST /api/{project_id}/envelope/", h.handleEnvelope)
-	mux.HandleFunc("POST /api/{project_id}/envelope", h.handleEnvelope)
-	mux.HandleFunc("OPTIONS /api/{project_id}/envelope/", h.handleOptions)
-	mux.HandleFunc("OPTIONS /api/{project_id}/envelope", h.handleOptions)
-
-	mux.HandleFunc("POST /api/{project_id}/store/", h.handleStore)
-	mux.HandleFunc("POST /api/{project_id}/store", h.handleStore)
-	mux.HandleFunc("OPTIONS /api/{project_id}/store/", h.handleOptions)
-	mux.HandleFunc("OPTIONS /api/{project_id}/store", h.handleOptions)
-
-	mux.HandleFunc("POST /api/{project_id}/security/", h.handleIgnore)
-	mux.HandleFunc("POST /api/{project_id}/security", h.handleIgnore)
-	mux.HandleFunc("POST /api/{project_id}/minidump/", h.handleIgnore)
-	mux.HandleFunc("POST /api/{project_id}/minidump", h.handleIgnore)
-	mux.HandleFunc("POST /api/{project_id}/user-feedback/", h.handleIgnore)
-	mux.HandleFunc("POST /api/{project_id}/user-feedback", h.handleIgnore)
-}
-
-func (h *Handler) handleOptions(responseWriter http.ResponseWriter, request *http.Request) {
-	responseWriter.Header().Set("Access-Control-Allow-Origin", "*")
-	responseWriter.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET")
-	responseWriter.Header().Set("Access-Control-Allow-Headers", "*")
-	responseWriter.WriteHeader(http.StatusNoContent)
-}
-
-func (h *Handler) handleEnvelope(responseWriter http.ResponseWriter, request *http.Request) {
-	projectID := request.PathValue("project_id")
-	gzipped := strings.EqualFold(request.Header.Get("Content-Encoding"), "gzip")
-
-	parsedEnvelope, err := envelope.Decode(request.Body, gzipped)
+// Envelope handles POST /api/{projectId}/envelope/.
+func (h *Handler) Envelope(w http.ResponseWriter, r *http.Request) {
+	projectID := r.PathValue("projectId")
+	body, ok := h.readBody(w, r, projectID)
+	if !ok {
+		return
+	}
+	env, err := sentry.ParseEnvelope(body)
 	if err != nil {
-		h.Logger.Printf("envelope decode error (project=%s): %v", projectID, err)
-		http.Error(responseWriter, err.Error(), http.StatusBadRequest)
+		h.Logger.Warn("bad envelope", "project", projectID, "err", err)
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	eventID := parsedEnvelope.Header.EventID
-	for _, item := range parsedEnvelope.Items {
+	now := time.Now()
+	key := publicKey(r, env.Header.DSN)
+	batch := store.Batch{ProjectID: projectID, ReceivedAt: now}
+	outcome := func(o int, itemType, reason string, qty int64) {
+		batch.Outcomes = append(batch.Outcomes, store.Outcome{Outcome: o, Category: store.DataCategory(itemType), Reason: reason, Quantity: qty})
+	}
+	invalid := func(itemType, reason string, err error) {
+		h.Logger.Warn("skip malformed item", "kind", itemType, "project", projectID, "err", err)
+		outcome(store.OutcomeInvalid, itemType, reason, 1)
+	}
+
+	// Like Relay, each item type goes to its own feature: only events and
+	// transactions become issues. Events go first so that attachments and
+	// user reports in the same envelope can be linked to them.
+	for _, item := range env.Items {
 		kind := item.Header.Type
 		if kind == "" {
 			kind = "event"
 		}
+		if kind != "event" && kind != "transaction" {
+			continue
+		}
+		var ev sentry.Event
+		if err := json.Unmarshal(item.Payload, &ev); err != nil {
+			invalid(kind, "invalid_json", err)
+			continue
+		}
+		ev.EventID = firstNonEmpty(ev.EventID, env.Header.EventID, newID())
+		h.record(r, store.Occurrence{ProjectID: projectID, PublicKey: key, Kind: kind, EventID: ev.EventID, ReceivedAt: now, Event: &ev})
+		outcome(store.OutcomeAccepted, kind, "", 1)
+	}
 
+	for _, item := range env.Items {
+		kind := item.Header.Type
 		switch kind {
-		case "event", "transaction":
-			var sentryEvent sentryevent.Event
-			if err := json.Unmarshal(item.Payload, &sentryEvent); err != nil {
-				h.Logger.Printf("skip malformed %s item (project=%s): %v", kind, projectID, err)
+		case "", "event", "transaction":
+			// handled above
+
+		case "attachment":
+			if env.Header.EventID == "" {
+				invalid(kind, "missing_event_id", errors.New("attachment without an envelope event_id"))
 				continue
 			}
-			id := sentryEvent.EventID
-			if id == "" {
-				id = eventID
-			}
-			if id == "" {
-				id = newID()
-			}
-			h.capture(store.Captured{
-				ID:         id,
-				ProjectID:  projectID,
-				Kind:       kind,
-				ReceivedAt: time.Now(),
-				GroupKey:   groupKey(projectID, &sentryEvent),
-				Event:      &sentryEvent,
+			batch.Attachments = append(batch.Attachments, store.Attachment{
+				EventID: env.Header.EventID, Type: item.Header.AttachmentType, Name: item.Header.Filename,
+				ContentType: item.Header.ContentType, Data: item.Payload,
 			})
+			outcome(store.OutcomeAccepted, kind, "", int64(len(item.Payload)))
+
+		case "user_report":
+			var rep sentry.UserReport
+			if err := json.Unmarshal(item.Payload, &rep); err != nil {
+				invalid(kind, "invalid_json", err)
+				continue
+			}
+			rep.EventID = firstNonEmpty(rep.EventID, env.Header.EventID)
+			batch.UserReports = append(batch.UserReports, rep)
+			outcome(store.OutcomeAccepted, kind, "", 1)
+
+		case "feedback":
+			var ev sentry.Event
+			if err := json.Unmarshal(item.Payload, &ev); err != nil {
+				invalid(kind, "invalid_json", err)
+				continue
+			}
+			rep, ok := sentry.FeedbackReport(&ev)
+			if !ok {
+				invalid(kind, "missing_feedback", errors.New("feedback item without a message"))
+				continue
+			}
+			batch.UserReports = append(batch.UserReports, rep)
+			outcome(store.OutcomeAccepted, kind, "", 1)
+
+		case "session":
+			var u sentry.SessionUpdate
+			if err := json.Unmarshal(item.Payload, &u); err != nil {
+				invalid(kind, "invalid_json", err)
+				continue
+			}
+			if err := store.ValidateSession(u); err != nil {
+				invalid(kind, "invalid_session", err)
+				continue
+			}
+			batch.Sessions = append(batch.Sessions, u)
+			outcome(store.OutcomeAccepted, kind, "", 1)
+
+		case "sessions":
+			var agg sentry.SessionAggregates
+			if err := json.Unmarshal(item.Payload, &agg); err != nil {
+				invalid(kind, "invalid_json", err)
+				continue
+			}
+			if agg.Attrs.Release == "" {
+				invalid(kind, "invalid_session", errors.New("session aggregates without a release"))
+				continue
+			}
+			batch.SessionAggregates = append(batch.SessionAggregates, agg)
+			var n int64
+			for _, a := range agg.Aggregates {
+				n += a.Total()
+			}
+			outcome(store.OutcomeAccepted, kind, "", n)
+
+		case "client_report":
+			var rep sentry.ClientReport
+			if err := json.Unmarshal(item.Payload, &rep); err != nil {
+				h.Logger.Warn("skip malformed item", "kind", kind, "project", projectID, "err", err)
+				continue
+			}
+			batch.Outcomes = append(batch.Outcomes, clientReportOutcomes(rep)...)
+
 		default:
-			// session, profile, attachment, client_report, etc: acknowledge
-			// but don't attempt to fully parse. Each gets its own fresh ID
-			// (rather than reusing the envelope's event_id) since an envelope
-			// can carry several of these items and they'd otherwise collide
-			// in the store's ID index.
-			h.capture(store.Captured{
-				ID:         newID(),
-				ProjectID:  projectID,
-				Kind:       kind,
-				ReceivedAt: time.Now(),
-			})
+			// profile, replay, check_in, span, log, statsd...: Sentry features
+			// this server doesn't implement. Acknowledged, counted as filtered.
+			outcome(store.OutcomeFiltered, kind, "feature_disabled", 1)
 		}
 	}
-
-	writeAck(responseWriter, eventID)
+	if err := h.Store.RecordBatch(r.Context(), batch); err != nil {
+		h.Logger.Error("store items", "project", projectID, "err", err)
+	}
+	writeAck(w, env.Header.EventID)
 }
 
-func (h *Handler) handleStore(responseWriter http.ResponseWriter, request *http.Request) {
-	projectID := request.PathValue("project_id")
-	gzipped := strings.EqualFold(request.Header.Get("Content-Encoding"), "gzip")
+// clientReportOutcomes turns an SDK's client report into outcomes, the way
+// Relay does: discarded events are client_discard, the rest keep their kind.
+func clientReportOutcomes(rep sentry.ClientReport) []store.Outcome {
+	ts := sentry.ParseTime(rep.Timestamp)
+	var out []store.Outcome
+	add := func(o int, events []sentry.DiscardedEvent, defaultReason string) {
+		for _, e := range events {
+			if e.Quantity <= 0 || e.Category == "" {
+				continue
+			}
+			out = append(out, store.Outcome{Outcome: o, Category: e.Category, Reason: firstNonEmpty(e.Reason, defaultReason),
+				Quantity: e.Quantity, Timestamp: ts})
+		}
+	}
+	add(store.OutcomeClientDiscard, rep.DiscardedEvents, "")
+	add(store.OutcomeRateLimited, rep.RateLimitedEvents, "")
+	add(store.OutcomeFiltered, rep.FilteredEvents, "")
+	add(store.OutcomeFiltered, rep.FilteredSamplingEvents, "Sampled")
+	return out
+}
 
-	body, err := readBody(request.Body, gzipped)
-	if err != nil {
-		h.Logger.Printf("store decode error (project=%s): %v", projectID, err)
-		http.Error(responseWriter, err.Error(), http.StatusBadRequest)
+// LegacyStore handles the legacy POST /api/{projectId}/store/ endpoint.
+func (h *Handler) LegacyStore(w http.ResponseWriter, r *http.Request) {
+	projectID := r.PathValue("projectId")
+	body, ok := h.readBody(w, r, projectID)
+	if !ok {
 		return
 	}
-
-	var sentryEvent sentryevent.Event
-	if err := json.Unmarshal(body, &sentryEvent); err != nil {
-		h.Logger.Printf("malformed store payload (project=%s): %v", projectID, err)
-		http.Error(responseWriter, "invalid event payload", http.StatusBadRequest)
+	now := time.Now()
+	countOutcome := func(o int, reason string) {
+		err := h.Store.RecordBatch(r.Context(), store.Batch{ProjectID: projectID, ReceivedAt: now,
+			Outcomes: []store.Outcome{{Outcome: o, Category: "error", Reason: reason, Quantity: 1}}})
+		if err != nil {
+			h.Logger.Error("store outcome", "project", projectID, "err", err)
+		}
+	}
+	var ev sentry.Event
+	if err := json.Unmarshal(body, &ev); err != nil {
+		h.Logger.Warn("bad store payload", "project", projectID, "err", err)
+		countOutcome(store.OutcomeInvalid, "invalid_json")
+		writeError(w, http.StatusBadRequest, "invalid event payload")
 		return
 	}
-	if sentryEvent.EventID == "" {
-		sentryEvent.EventID = newID()
+	if ev.EventID == "" {
+		ev.EventID = newID()
 	}
-
-	h.capture(store.Captured{
-		ID:         sentryEvent.EventID,
-		ProjectID:  projectID,
-		Kind:       "event",
-		ReceivedAt: time.Now(),
-		GroupKey:   groupKey(projectID, &sentryEvent),
-		Event:      &sentryEvent,
-	})
-
-	writeAck(responseWriter, sentryEvent.EventID)
+	h.record(r, store.Occurrence{ProjectID: projectID, PublicKey: publicKey(r, ""), Kind: "event", EventID: ev.EventID, ReceivedAt: now, Event: &ev})
+	countOutcome(store.OutcomeAccepted, "")
+	writeAck(w, ev.EventID)
 }
 
-// handleIgnore acknowledges endpoints we intentionally don't process
-// (security reports, minidumps) so the SDK doesn't treat them as failures.
-func (h *Handler) handleIgnore(responseWriter http.ResponseWriter, request *http.Request) {
-	io.Copy(io.Discard, request.Body)
-	writeAck(responseWriter, "")
-}
-
-func (h *Handler) capture(capturedEvent store.Captured) {
-	stored, isNew, err := h.Store.Add(capturedEvent)
+// UserFeedback handles POST /api/{projectId}/user-feedback/ with
+// {"event_id", "name", "email", "comments"}, stored like a user_report item.
+func (h *Handler) UserFeedback(w http.ResponseWriter, r *http.Request) {
+	projectID := r.PathValue("projectId")
+	body, ok := h.readBody(w, r, projectID)
+	if !ok {
+		return
+	}
+	var rep sentry.UserReport
+	if err := json.Unmarshal(body, &rep); err != nil || strings.TrimSpace(rep.Comments) == "" {
+		writeError(w, http.StatusBadRequest, "expected {\"event_id\", \"name\", \"email\", \"comments\"}")
+		return
+	}
+	err := h.Store.RecordBatch(r.Context(), store.Batch{ProjectID: projectID, ReceivedAt: time.Now(),
+		UserReports: []sentry.UserReport{rep},
+		Outcomes:    []store.Outcome{{Outcome: store.OutcomeAccepted, Category: store.DataCategory("user_report"), Quantity: 1}}})
 	if err != nil {
-		h.Logger.Printf("store event: %v", err)
+		h.Logger.Error("store user feedback", "project", projectID, "err", err)
+		writeError(w, http.StatusInternalServerError, "could not store feedback")
+		return
+	}
+	writeAck(w, rep.EventID)
+}
+
+// Ignore acknowledges endpoints that are intentionally not processed
+// (security reports, minidumps) so SDKs don't retry them.
+func (h *Handler) Ignore(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+	_, _ = sentry.ReadBody(r.Body, false, MaxBodyBytes)
+	writeAck(w, "")
+}
+
+// Options answers CORS preflight requests from browser SDKs.
+func (h *Handler) Options(w http.ResponseWriter, r *http.Request) {
+	setCORS(w)
+	w.Header().Set("Access-Control-Max-Age", "86400")
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) readBody(w http.ResponseWriter, r *http.Request, projectID string) ([]byte, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, MaxBodyBytes)
+	gzipped := strings.EqualFold(r.Header.Get("Content-Encoding"), "gzip")
+	body, err := sentry.ReadBody(r.Body, gzipped, MaxBodyBytes)
+	if err != nil {
+		status := http.StatusBadRequest
+		var maxErr *http.MaxBytesError
+		if errors.Is(err, sentry.ErrTooLarge) || errors.As(err, &maxErr) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		h.Logger.Warn("unreadable body", "project", projectID, "err", err)
+		writeError(w, status, err.Error())
+		return nil, false
+	}
+	return body, true
+}
+
+func (h *Handler) record(r *http.Request, occ store.Occurrence) {
+	issue, isNew, err := h.Store.Record(r.Context(), occ)
+	if err != nil {
+		h.Logger.Error("store occurrence", "project", occ.ProjectID, "kind", occ.Kind, "err", err)
+		return
 	}
 	if h.Print != nil {
-		h.Print(stored, isNew)
+		h.Print(issue, occ.Event, isNew)
 	}
 }
 
-// groupKey combines the project ID with the event's own grouping identity so
-// identical errors from different projects are never merged together.
-func groupKey(projectID string, sentryEvent *sentryevent.Event) string {
-	key := sentryEvent.GroupKey()
-	if key == "" {
-		return ""
-	}
-	return projectID + "\x00" + key
+func setCORS(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Access-Control-Allow-Origin", "*")
+	h.Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+	h.Set("Access-Control-Allow-Headers", "*")
+	h.Set("Access-Control-Expose-Headers", "X-Sentry-Error, X-Sentry-Rate-Limits, Retry-After")
 }
 
-func readBody(reader io.Reader, gzipped bool) ([]byte, error) {
-	if !gzipped {
-		return io.ReadAll(reader)
+func writeAck(w http.ResponseWriter, eventID string) {
+	setCORS(w)
+	w.Header().Set("Content-Type", "application/json")
+	resp := map[string]string{}
+	if eventID != "" {
+		resp["id"] = eventID
 	}
-	gzipReader, err := gzip.NewReader(reader)
-	if err != nil {
-		return nil, fmt.Errorf("gzip: %w", err)
-	}
-	defer gzipReader.Close()
-	return io.ReadAll(gzipReader)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
-func writeAck(responseWriter http.ResponseWriter, eventID string) {
-	responseWriter.Header().Set("Access-Control-Allow-Origin", "*")
-	responseWriter.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS, GET")
-	responseWriter.Header().Set("Access-Control-Allow-Headers", "*")
-	responseWriter.Header().Set("Content-Type", "application/json")
-	responseWriter.WriteHeader(http.StatusOK)
-	if eventID == "" {
-		responseWriter.Write([]byte(`{}`))
-		return
+func writeError(w http.ResponseWriter, status int, msg string) {
+	setCORS(w)
+	w.Header().Set("X-Sentry-Error", msg)
+	http.Error(w, msg, status)
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
 	}
-	fmt.Fprintf(responseWriter, `{"id":%q}`, eventID)
+	return ""
 }
 
 func newID() string {
-	randomBytes := make([]byte, 16)
-	if _, err := rand.Read(randomBytes); err != nil {
-		return "00000000000000000000000000000000"
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// publicKey finds the DSN public key an SDK authenticated with: the
+// X-Sentry-Auth header, the sentry_key query parameter, or the envelope's DSN.
+func publicKey(r *http.Request, dsn string) string {
+	for _, part := range strings.Split(strings.TrimPrefix(r.Header.Get("X-Sentry-Auth"), "Sentry "), ",") {
+		if k, v, ok := strings.Cut(strings.TrimSpace(part), "="); ok && k == "sentry_key" {
+			return v
+		}
 	}
-	return hex.EncodeToString(randomBytes)
+	if k := r.URL.Query().Get("sentry_key"); k != "" {
+		return k
+	}
+	if u, err := url.Parse(dsn); err == nil && u.User != nil {
+		return u.User.Username()
+	}
+	return ""
 }
