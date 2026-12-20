@@ -1,11 +1,14 @@
-// Package console pretty-prints captured events to stdout as they arrive.
+// Package console pretty-prints captured events to a terminal as they arrive.
 package console
 
 import (
 	"fmt"
 	"io"
+	"sort"
 	"strings"
+	"time"
 
+	"github.com/ravisxcr/error-logger/internal/sentry"
 	"github.com/ravisxcr/error-logger/internal/store"
 )
 
@@ -19,6 +22,8 @@ const (
 	cyan   = "\x1b[36m"
 	gray   = "\x1b[90m"
 )
+
+const maxLines = 8
 
 func levelColor(level string) string {
 	switch strings.ToLower(level) {
@@ -35,118 +40,89 @@ func levelColor(level string) string {
 	}
 }
 
-// Print writes a human-readable summary of capturedEvent to writer. isNew reports whether
-// this is the first occurrence of capturedEvent's underlying error; repeats print a
-// single compact "seen again" line carrying the running count instead of a
-// full block, so the console doesn't get flooded with duplicate stacktraces.
-func Print(writer io.Writer, capturedEvent store.Captured, isNew bool) {
-	timestamp := capturedEvent.LastSeen.Local().Format("15:04:05")
+// Print writes a summary of an occurrence. First occurrences get a full block
+// with stack trace and breadcrumbs; repeats get one compact "seen again" line
+// so the terminal isn't flooded with duplicate stack traces.
+func Print(w io.Writer, issue store.Issue, ev *sentry.Event, isNew bool) {
+	ts := issue.LastSeen.Local().Format("15:04:05")
+	lc := levelColor(issue.Level)
+	head := fmt.Sprintf("%s[%s]%s %s%-7s%s project=%s", dim, ts, reset, lc, strings.ToUpper(issue.Level), reset, issue.ProjectID)
 
-	if capturedEvent.Event == nil {
-		fmt.Fprintf(writer, "%s[%s]%s %s%-10s%s project=%s id=%s\n",
-			dim, timestamp, reset, cyan, capturedEvent.Kind, reset, capturedEvent.ProjectID, capturedEvent.ID)
+	if ev == nil || !isNew {
+		fmt.Fprintf(w, "%s %s(%s x%d)%s %s %sid=%s%s\n", head, gray, issue.Kind, issue.Count, reset, issue.Title, gray, issue.ID, reset)
 		return
 	}
 
-	event := capturedEvent.Event
-	level := event.Level
-	if level == "" {
-		if capturedEvent.Kind == "event" {
-			level = "error"
-		} else {
-			level = "info"
-		}
+	if issue.Kind != "event" {
+		head += " kind=" + issue.Kind
 	}
-	colorCode := levelColor(level)
+	if ev.Environment != "" {
+		head += " env=" + ev.Environment
+	}
+	if ev.Release != "" {
+		head += " release=" + ev.Release
+	}
+	fmt.Fprintln(w, head)
 
-	if !isNew {
-		var summary string
-		switch {
-		case event.Exception != nil && len(event.Exception.Values) > 0:
-			exception := event.Exception.Values[len(event.Exception.Values)-1]
-			summary = fmt.Sprintf("%s: %s", exception.Type, exception.Value)
-		case event.MessageText() != "":
-			summary = event.MessageText()
-		case event.Transaction != "":
-			summary = event.Transaction
-		}
-		fmt.Fprintf(writer, "%s[%s]%s %s%-7s%s project=%s %s(seen again x%d)%s %s %sid=%s%s\n",
-			dim, timestamp, reset, colorCode, strings.ToUpper(level), reset, capturedEvent.ProjectID, gray, capturedEvent.Count, reset, summary, gray, capturedEvent.ID, reset)
-		return
-	}
-
-	header := fmt.Sprintf("%s[%s]%s %s%-7s%s project=%s", dim, timestamp, reset, colorCode, strings.ToUpper(level), reset, capturedEvent.ProjectID)
-	if capturedEvent.Kind != "event" {
-		header += fmt.Sprintf(" kind=%s", capturedEvent.Kind)
-	}
-	if event.Environment != "" {
-		header += fmt.Sprintf(" env=%s", event.Environment)
-	}
-	if event.Release != "" {
-		header += fmt.Sprintf(" release=%s", event.Release)
-	}
-	fmt.Fprintln(writer, header)
-
-	if event.Exception != nil {
-		for _, exception := range event.Exception.Values {
-			fmt.Fprintf(writer, "  %s%s%s: %s\n", bold, exception.Type, reset, exception.Value)
-			if exception.Stacktrace != nil {
-				frames := exception.Stacktrace.Frames
-				startIndex := 0
-				if len(frames) > 8 {
-					startIndex = len(frames) - 8
-					fmt.Fprintf(writer, "    %s... %d earlier frames omitted%s\n", gray, startIndex, reset)
+	if ev.Exception != nil && len(ev.Exception.Values) > 0 {
+		for _, exc := range ev.Exception.Values {
+			fmt.Fprintf(w, "  %s%s%s: %s\n", bold, exc.Type, reset, exc.Value)
+			if exc.Stacktrace == nil {
+				continue
+			}
+			frames := exc.Stacktrace.Frames
+			if n := len(frames) - maxLines; n > 0 {
+				fmt.Fprintf(w, "    %s... %d earlier frames omitted%s\n", gray, n, reset)
+				frames = frames[n:]
+			}
+			for _, f := range frames {
+				loc := f.Filename
+				if loc == "" {
+					loc = f.AbsPath
 				}
-				for _, stackFrame := range frames[startIndex:] {
-					location := stackFrame.Filename
-					if location == "" {
-						location = stackFrame.AbsPath
-					}
-					fmt.Fprintf(writer, "    %sat%s %s (%s:%d)\n", gray, reset, formatFunctionName(stackFrame.Function), location, stackFrame.Lineno)
+				fn := f.Function
+				if fn == "" {
+					fn = "<unknown>"
 				}
+				fmt.Fprintf(w, "    %sat%s %s (%s:%d)\n", gray, reset, fn, loc, f.Lineno)
 			}
 		}
-	} else if messageText := event.MessageText(); messageText != "" {
-		fmt.Fprintf(writer, "  %s\n", messageText)
-	} else if event.Transaction != "" {
-		fmt.Fprintf(writer, "  %s\n", event.Transaction)
+	} else if issue.Title != "" {
+		fmt.Fprintf(w, "  %s\n", issue.Title)
 	}
 
-	if event.Breadcrumbs != nil && len(event.Breadcrumbs.Values) > 0 {
-		crumbs := event.Breadcrumbs.Values
-		startIndex := 0
-		if len(crumbs) > 8 {
-			startIndex = len(crumbs) - 8
-			fmt.Fprintf(writer, "  %sBreadcrumbs (%d earlier omitted):%s\n", gray, startIndex, reset)
-		} else {
-			fmt.Fprintf(writer, "  %sBreadcrumbs:%s\n", gray, reset)
+	if ev.Breadcrumbs != nil && len(ev.Breadcrumbs.Values) > 0 {
+		crumbs := ev.Breadcrumbs.Values
+		label := "Breadcrumbs:"
+		if n := len(crumbs) - maxLines; n > 0 {
+			label = fmt.Sprintf("Breadcrumbs (%d earlier omitted):", n)
+			crumbs = crumbs[n:]
 		}
-		for _, breadcrumb := range crumbs[startIndex:] {
-			breadcrumbTimestamp := breadcrumb.Time().Local().Format("15:04:05.000")
-			breadcrumbLevelColor := levelColor(breadcrumb.Level)
-			category := breadcrumb.Category
-			if category == "" {
-				category = breadcrumb.Type
+		fmt.Fprintf(w, "  %s%s%s\n", gray, label, reset)
+		for _, b := range crumbs {
+			cat := b.Category
+			if cat == "" {
+				cat = b.Type
 			}
-			fmt.Fprintf(writer, "    %s%s%s %s%-7s%s %s%s%s: %s\n",
-				dim, breadcrumbTimestamp, reset, breadcrumbLevelColor, strings.ToUpper(breadcrumb.Level), reset, gray, category, reset, breadcrumb.Message)
+			fmt.Fprintf(w, "    %s%s%s %s%-7s%s %s%s%s: %s\n", dim, formatTime(b.Time()), reset,
+				levelColor(b.Level), strings.ToUpper(b.Level), reset, gray, cat, reset, b.Message)
 		}
 	}
 
-	if len(event.Tags) > 0 {
-		var tagPairs []string
-		for tagKey, tagValue := range event.Tags {
-			tagPairs = append(tagPairs, fmt.Sprintf("%s=%s", tagKey, tagValue))
+	if len(ev.Tags) > 0 {
+		pairs := make([]string, 0, len(ev.Tags))
+		for k, v := range ev.Tags {
+			pairs = append(pairs, k+"="+v)
 		}
-		fmt.Fprintf(writer, "  %stags: %s%s\n", gray, strings.Join(tagPairs, " "), reset)
+		sort.Strings(pairs)
+		fmt.Fprintf(w, "  %stags: %s%s\n", gray, strings.Join(pairs, " "), reset)
 	}
-
-	fmt.Fprintf(writer, "  %sid=%s%s\n", gray, capturedEvent.ID, reset)
+	fmt.Fprintf(w, "  %sid=%s%s\n", gray, issue.ID, reset)
 }
 
-func formatFunctionName(functionName string) string {
-	if functionName == "" {
-		return "<unknown>"
+func formatTime(t time.Time) string {
+	if t.IsZero() {
+		return "--:--:--.---"
 	}
-	return functionName
+	return t.Local().Format("15:04:05.000")
 }

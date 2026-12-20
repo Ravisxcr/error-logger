@@ -50,7 +50,7 @@ async function main() {
 
   // 3. Flush events before exiting
   try {
-    await Sentry.flush(2000);
+    await Sentry.flush(10000);
   } catch (err) {
     console.warn("Warning: Sentry flush failed (is server running?):", err.message);
   }

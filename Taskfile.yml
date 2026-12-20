@@ -1,0 +1,103 @@
+version: '3'
+
+vars:
+  IMAGE: '{{.IMAGE | default "error-logger"}}'
+  VERSION:
+    sh: cat VERSION
+
+tasks:
+  default:
+    desc: Show this help
+    silent: true
+    cmds:
+      - task --list
+
+  install:
+    desc: Install Node dependencies and download Go modules
+    cmds:
+      - npm install
+      - go mod download
+
+  dev:
+    desc: Run the dev server (Next.js + Go routes, hot reload) on :9000
+    cmds:
+      - npm run dev
+
+  build:
+    desc: Production build (compiles all Go routes into one executable)
+    cmds:
+      - npm run build
+
+  start:
+    desc: Serve the production build on :9000
+    cmds:
+      - npm start
+
+  test:
+    desc: Run Go unit tests
+    cmds:
+      - task: test-go
+
+  test-go:
+    cmds:
+      - go test ./internal/...
+
+  lint:
+    desc: Typecheck + ESLint + go vet
+    cmds:
+      - npx tsc --noEmit
+      - npx eslint src
+      - go vet ./internal/...
+
+  check:
+    desc: Everything CI should run
+    # cmds rather than deps: deps run in parallel
+    cmds:
+      - task: lint
+      - task: test
+      - task: build
+
+  docker-build:
+    desc: Build the Docker image
+    cmds:
+      - docker build -t {{.IMAGE}}:{{.VERSION}} -t {{.IMAGE}}:latest .
+
+  docker-up:
+    desc: Run with Docker Compose (data persisted in ./data)
+    cmds:
+      - docker compose up --build
+
+  docker-down:
+    desc: Stop Docker Compose
+    cmds:
+      - docker compose down
+
+  test-sdks:
+    desc: Run the Python, Node and Go SDK demos against a containerised server
+    cmds:
+      - docker compose -f compose.test.yml up --build --abort-on-container-exit --exit-code-from test-go
+      - docker compose -f compose.test.yml down
+
+  demo-python:
+    desc: Send demo events from the Python SDK to a server on :9000
+    dir: demo/python
+    cmds:
+      - uv run main.py
+
+  demo-node:
+    desc: Send demo events from the Node SDK to a server on :9000
+    dir: demo/node
+    cmds:
+      - npm install --no-audit --no-fund
+      - node index.js
+
+  demo-go:
+    desc: Send demo events from the Go SDK to a server on :9000
+    dir: demo/go
+    cmds:
+      - go run main.go
+
+  clean:
+    desc: Remove build output
+    cmds:
+      - rm -rf .next

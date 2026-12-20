@@ -1,0 +1,132 @@
+@import "tailwindcss";
+
+/* Dark mode follows the data-theme attribute set by the theme script. */
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+
+/*
+ * Issue-tracker palette: purple accent, warm grays, dense bordered panels.
+ * Syntax-highlighting colors are variables too, so code follows the theme.
+ */
+:root {
+  --bg: #faf9fb;
+  --surface: #ffffff;
+  --surface-2: #faf9fb;
+  --surface-3: #f3f1f6;
+  --border: #e0dce5;
+  --border-strong: #c6becf;
+  --fg: #2b2233;
+  --fg-2: #3e3446;
+  --muted: #80708f;
+  --accent: #6c5fc7;
+  --accent-hover: #5b4cc0;
+  --accent-fg: #ffffff;
+  --accent-soft: #f1effc;
+  --link: #6559c5;
+
+  --code-bg: #fbfafc;
+  --code-gutter: #a397ae;
+  --code-current: #efebfd;
+  --code-current-border: #6c5fc7;
+  --tok-plain: #3e3446;
+  --tok-comment: #9386a0;
+  --tok-keyword: #a4378c;
+  --tok-string: #2c7a4b;
+  --tok-number: #b05f0f;
+  --tok-function: #5b4cc0;
+  --tok-class: #8a3fb5;
+  --tok-punct: #6b5f76;
+  --tok-operator: #a4378c;
+  --tok-property: #2f6fae;
+
+  color-scheme: light;
+}
+
+[data-theme="dark"] {
+  --bg: #1a141f;
+  --surface: #221a29;
+  --surface-2: #261e2e;
+  --surface-3: #2f2638;
+  --border: #3a3043;
+  --border-strong: #4d4258;
+  --fg: #ebe6ef;
+  --fg-2: #d6cfdc;
+  --muted: #a094ac;
+  --accent: #8c7ff0;
+  --accent-hover: #a094f5;
+  --accent-fg: #ffffff;
+  --accent-soft: #2e2645;
+  --link: #a99ef7;
+
+  --code-bg: #1d1623;
+  --code-gutter: #6d6178;
+  --code-current: #33285a;
+  --code-current-border: #8c7ff0;
+  --tok-plain: #e2dbe8;
+  --tok-comment: #8a7d96;
+  --tok-keyword: #f07eca;
+  --tok-string: #8fd6a4;
+  --tok-number: #f2b36b;
+  --tok-function: #b4a9ff;
+  --tok-class: #d7a6f7;
+  --tok-punct: #b3a8bd;
+  --tok-operator: #f07eca;
+  --tok-property: #8cc4f5;
+
+  color-scheme: dark;
+}
+
+@theme inline {
+  --color-bg: var(--bg);
+  --color-surface: var(--surface);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+  --color-border: var(--border);
+  --color-border-strong: var(--border-strong);
+  --color-fg: var(--fg);
+  --color-fg-2: var(--fg-2);
+  --color-muted: var(--muted);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-link: var(--link);
+  --color-code-bg: var(--code-bg);
+  --color-code-gutter: var(--code-gutter);
+  --color-code-current: var(--code-current);
+  --color-code-current-border: var(--code-current-border);
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "Cascadia Code", "JetBrains Mono", Menlo, Consolas, monospace;
+}
+
+html {
+  background: var(--bg);
+  color: var(--fg);
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 14px;
+}
+
+::selection {
+  background: color-mix(in oklab, var(--accent) 28%, transparent);
+}
+
+dialog::backdrop {
+  background: rgb(26 20 31 / 0.55);
+}
+
+summary {
+  list-style: none;
+}
+summary::-webkit-details-marker {
+  display: none;
+}
+
+@keyframes pulse-ring {
+  0% { transform: scale(1); opacity: 0.6; }
+  100% { transform: scale(2.4); opacity: 0; }
+}
+.animate-pulse-ring {
+  animation: pulse-ring 1.6s cubic-bezier(0, 0, 0.2, 1) infinite;
+}
