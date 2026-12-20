@@ -1,21 +1,10 @@
 import type { NextConfig } from "next";
+import { PHASE_DEVELOPMENT_SERVER } from "next/constants";
 
-const nextConfig: NextConfig = {
-  // Go Route Handlers (src/app/**/route.go) power the Sentry ingest endpoints
-  // and the dashboard API. See node_modules/next/dist/docs/app/api-reference/file-conventions/route-go.md
-  experimental: { goRoutes: true },
-  // Sentry SDKs POST to `/api/<id>/envelope/` (trailing slash) and won't
-  // follow a 308 redirect for a POST, so serve both spellings directly.
-  skipTrailingSlashRedirect: true,
-  // The self-contained server bundle (which includes the compiled Go executable)
-  // is only for the Docker image: `next start` does not support it.
-  output: process.env.NEXT_OUTPUT === "standalone" ? "standalone" : undefined,
-  poweredByHeader: false,
+const shared: NextConfig = {
   // DSNs often use 127.0.0.1; let the dashboard hydrate there in `next dev` too.
   allowedDevOrigins: ["127.0.0.1"],
   devIndicators: { position: "bottom-right" },
-  cacheComponents: true,
-  partialPrefetching: true,
   turbopack: {
     rules: {
       "*.css": {
@@ -26,4 +15,18 @@ const nextConfig: NextConfig = {
   },
 };
 
-export default nextConfig;
+export default function nextConfig(phase: string): NextConfig {
+  // Production is a static export that the Go server embeds and serves.
+  if (phase !== PHASE_DEVELOPMENT_SERVER) return { ...shared, output: "export" };
+
+  // In development `next dev` serves the UI and forwards /api to the Go server.
+  const api = process.env.API_URL ?? "http://127.0.0.1:9001";
+  return {
+    ...shared,
+    // Sentry SDKs won't follow a redirect for a POST to `/api/<id>/envelope/`.
+    skipTrailingSlashRedirect: true,
+    // Compression would buffer the Server-Sent Events stream.
+    compress: false,
+    rewrites: async () => [{ source: "/api/:path*", destination: `${api}/api/:path*` }],
+  };
+}

@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import useSWR from "swr";
 import {
   Activity,
@@ -58,6 +58,7 @@ import { absoluteTime, bytes, compact, contextSummary, plural, stringify } from 
 import type { ActivityItem, Attachment, IssueDetail, IssueStatus, Meta, SentryEvent } from "@/lib/types";
 import { FeedbackItem } from "./project-views";
 import { PageBody, PageHeader } from "./app-shell";
+import { projectHref } from "@/lib/routes";
 import { BreadcrumbTable } from "./breadcrumbs";
 import { CodeBlock } from "./code-block";
 import { useConfirm } from "./confirm";
@@ -68,8 +69,8 @@ import { Age, Button, CopyButton, EmptyState, LevelBadge, Panel, RelativeTime, S
 type Tab = "details" | "events" | "json";
 
 export function IssueView() {
-  const { issueId } = useParams<{ issueId: string }>();
   const search = useSearchParams();
+  const issueId = search.get("id") ?? "";
   const router = useRouter();
   const pathname = usePathname();
   const eventId = search.get("event") ?? "";
@@ -126,7 +127,7 @@ export function IssueView() {
     });
     if (!ok) return;
     await deleteIssues([issue.id]);
-    router.push(`/projects/${encodeURIComponent(issue.projectId)}`);
+    router.push(projectHref(issue.projectId));
   };
 
   return (
@@ -134,7 +135,7 @@ export function IssueView() {
       <PageHeader
         crumbs={[
           { label: "Projects", href: "/" },
-          { label: `Project ${issue.projectId}`, href: `/projects/${encodeURIComponent(issue.projectId)}` },
+          { label: `Project ${issue.projectId}`, href: projectHref(issue.projectId) },
           { label: <span className="font-mono text-xs">{issue.shortId}</span> },
         ]}
         title={

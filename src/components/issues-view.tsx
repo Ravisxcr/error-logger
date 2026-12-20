@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
+import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import useSWR from "swr";
 import {
@@ -33,6 +33,7 @@ import { deleteIssues, updateIssues } from "@/lib/api";
 import { compact, plural } from "@/lib/format";
 import type { Issue, IssueStatus, Meta, ProjectSummary } from "@/lib/types";
 import { useSelection } from "@/lib/use-selection";
+import { issueHref, projectHref } from "@/lib/routes";
 import { PageBody, PageHeader } from "./app-shell";
 import { useConfirm } from "./confirm";
 import { DsnSetup } from "./dsn-setup";
@@ -56,9 +57,8 @@ const STATUS_TABS: { value: string; label: string; icon: LucideIcon }[] = [
 const GRID = "grid grid-cols-[1.5rem_minmax(0,1fr)_2.75rem] items-center gap-x-3 md:grid-cols-[1.75rem_minmax(0,1fr)_10rem_5.5rem_5.5rem] md:gap-x-4";
 
 export function IssuesView() {
-  const { projectId } = useParams<{ projectId: string }>();
-  const project = decodeURIComponent(projectId);
   const search = useSearchParams();
+  const project = search.get("id") ?? "";
   const router = useRouter();
   const pathname = usePathname();
 
@@ -229,7 +229,7 @@ export function IssuesView() {
           ) : issues.length === 0 ? (
             <EmptyState icon={<Inbox className="size-6" />} title={filtered ? "No issues match these filters" : status === "unresolved" ? "No unresolved issues" : `No ${status === "all" ? "" : status + " "}issues`}>
               {filtered ? (
-                <Button size="sm" className="mt-3" onClick={() => router.replace(pathname)}>
+                <Button size="sm" className="mt-3" onClick={() => router.replace(projectHref(project))}>
                   Clear filters
                 </Button>
               ) : (
@@ -274,7 +274,7 @@ function IssueRow({
         {selectable && <Checkbox label="Select issue" checked={selected} onChange={onSelect} />}
       </div>
       <div className="min-w-0">
-        <Link href={`/issues/${issue.id}`} className="line-clamp-2 text-[15px] wrap-break-word text-fg md:line-clamp-1 after:absolute after:inset-0 group-hover:text-link">
+        <Link href={issueHref(issue.id)} className="line-clamp-2 text-[15px] wrap-break-word text-fg md:line-clamp-1 after:absolute after:inset-0 group-hover:text-link">
           {message ? (
             <>
               <span className="font-semibold">{type}</span>

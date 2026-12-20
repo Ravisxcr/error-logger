@@ -1,5 +1,9 @@
 .git
 .next
+out
+bin
+internal/web/dist/*
+!internal/web/dist/.gitkeep
 node_modules
 data
 demo

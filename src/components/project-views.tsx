@@ -1,19 +1,19 @@
 "use client";
 
 import Link from "next/link";
-import { useParams, usePathname, useRouter, useSearchParams } from "next/navigation";
+import { useRouter, useSearchParams } from "next/navigation";
 import { useState } from "react";
 import useSWR from "swr";
 import { ChartColumn, Layers, MessageSquareText, Rocket, TriangleAlert, type LucideIcon } from "lucide-react";
 import { absoluteTime, bytes, compact, plural } from "@/lib/format";
 import type { CategoryOutcomes, Feedback, OutcomeStats, ProjectSummary, ReleaseHealth } from "@/lib/types";
+import { issueHref, projectHref } from "@/lib/routes";
 import { PageBody, PageHeader } from "./app-shell";
 import { PlatformIcon } from "./platform-icon";
 import { EmptyState, Panel, RelativeTime, Skeleton, cx } from "./ui";
 
 function useProject() {
-  const { projectId } = useParams<{ projectId: string }>();
-  const project = decodeURIComponent(projectId);
+  const project = useSearchParams().get("id") ?? "";
   const { data } = useSWR<{ projects: ProjectSummary[] }>("/api/v1/projects");
   return { project, summary: data?.projects.find((p) => p.projectId === project) };
 }
@@ -22,7 +22,7 @@ function Header({ title, icon: Icon, children }: { title: string; icon: LucideIc
   const { project, summary } = useProject();
   return (
     <PageHeader
-      crumbs={[{ label: "Projects", href: "/" }, { label: `Project ${project}`, href: `/projects/${encodeURIComponent(project)}` }, { label: title }]}
+      crumbs={[{ label: "Projects", href: "/" }, { label: `Project ${project}`, href: projectHref(project) }, { label: title }]}
       title={
         <span className="flex items-center gap-2.5">
           <PlatformIcon platform={summary?.platform} className="size-6 rounded-md text-[9px]" />
@@ -51,7 +51,6 @@ export function ReleasesView() {
   const { project, summary } = useProject();
   const search = useSearchParams();
   const router = useRouter();
-  const pathname = usePathname();
   const environment = search.get("environment") ?? "";
   const qs = environment ? `?environment=${encodeURIComponent(environment)}` : "";
   const { data, error, isLoading } = useSWR<{ releases: ReleaseHealth[] }>(`/api/v1/projects/${encodeURIComponent(project)}/releases${qs}`);
@@ -66,7 +65,7 @@ export function ReleasesView() {
             <span className="sr-only">Environment</span>
             <select
               value={environment}
-              onChange={(e) => router.replace(e.target.value ? `${pathname}?environment=${encodeURIComponent(e.target.value)}` : pathname)}
+              onChange={(e) => router.replace(`${projectHref(project, "releases")}${e.target.value ? `&environment=${encodeURIComponent(e.target.value)}` : ""}`)}
               className="bg-transparent outline-none"
             >
               <option value="">All environments</option>
@@ -215,7 +214,7 @@ export function FeedbackItem({ feedback: f, showIssue }: { feedback: Feedback; s
         </div>
         <p className="mt-1 wrap-break-word whitespace-pre-wrap">{f.comments}</p>
         {showIssue && f.issue && (
-          <Link href={`/issues/${f.issue.id}${f.eventId ? `?event=${encodeURIComponent(f.eventId)}` : ""}`} className="mt-1.5 inline-flex max-w-full items-center gap-1.5 text-xs text-link hover:underline">
+          <Link href={issueHref(f.issue.id, f.eventId)} className="mt-1.5 inline-flex max-w-full items-center gap-1.5 text-xs text-link hover:underline">
             <span className="font-mono">{f.issue.shortId}</span>
             <span className="truncate">{f.issue.title}</span>
           </Link>

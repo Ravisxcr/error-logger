@@ -1,8 +1,5 @@
-// Package app wires configuration and shared state for the Go route handlers.
-//
-// Next.js compiles every route.go into one executable in production but runs
-// each route as its own process in development, so everything here is built
-// lazily, once per process, from environment variables.
+// Package app wires configuration, shared state and HTTP routes. State is built
+// lazily, on the first request, from environment variables.
 package app
 
 import (

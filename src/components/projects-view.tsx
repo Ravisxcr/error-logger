@@ -4,6 +4,7 @@ import Link from "next/link";
 import useSWR from "swr";
 import { Activity, Bug, ChartColumn, ChevronRight, Clock, MoreHorizontal, Plug, Radio, Trash2, TriangleAlert, type LucideIcon } from "lucide-react";
 import { deleteProjects } from "@/lib/api";
+import { projectHref } from "@/lib/routes";
 import { compact, plural } from "@/lib/format";
 import type { Meta, ProjectSummary } from "@/lib/types";
 import { useSelection } from "@/lib/use-selection";
@@ -130,7 +131,7 @@ function ProjectCard({
       <div className="flex items-center gap-3 px-4 pt-4">
         <PlatformIcon platform={p.platform} className="size-8 rounded-md text-[11px]" />
         <div className="min-w-0 flex-1">
-          <Link href={`/projects/${encodeURIComponent(p.projectId)}`} className="block truncate text-[15px] font-semibold after:absolute after:inset-0 hover:text-link">
+          <Link href={projectHref(p.projectId)} className="block truncate text-[15px] font-semibold after:absolute after:inset-0 hover:text-link">
             Project {p.projectId}
           </Link>
           <div className="text-xs text-muted">{p.platform || "unknown platform"}</div>

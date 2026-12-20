@@ -19,6 +19,10 @@
 
 # production
 /build
+/bin/
+# dashboard export, embedded by the Go server
+/internal/web/dist/*
+!/internal/web/dist/.gitkeep
 
 # misc
 .DS_Store

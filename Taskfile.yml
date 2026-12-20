@@ -4,6 +4,10 @@ vars:
   IMAGE: '{{.IMAGE | default "error-logger"}}'
   VERSION:
     sh: cat VERSION
+  # ".exe" on Windows, or whatever GOOS asks for
+  EXE:
+    sh: go env GOEXE
+  BIN: bin/error-logger{{.EXE}}
 
 tasks:
   default:
@@ -19,19 +23,34 @@ tasks:
       - go mod download
 
   dev:
-    desc: Run the dev server (Next.js + Go routes, hot reload) on :9000
+    desc: UI with hot reload on :9000, Go API on :9001 (restart to pick up Go changes)
+    deps: [dev-api, dev-web]
+
+  dev-api:
+    env:
+      ERROR_LOGGER_ADDR: 127.0.0.1:9001
+    cmds:
+      - go run ./cmd/server
+
+  dev-web:
     cmds:
       - npm run dev
 
   build:
-    desc: Production build (compiles all Go routes into one executable)
+    desc: Build the single executable with the dashboard embedded
     cmds:
       - npm run build
+      - rm -rf internal/web/dist
+      - cp -r out internal/web/dist
+      - touch internal/web/dist/.gitkeep
+      - cmd: go build -trimpath -ldflags="-s -w" -o {{.BIN}} ./cmd/server
+    env:
+      CGO_ENABLED: '0'
 
   start:
-    desc: Serve the production build on :9000
+    desc: Run the built executable on :9000
     cmds:
-      - npm start
+      - ./{{.BIN}}
 
   test:
     desc: Run Go unit tests
@@ -40,14 +59,16 @@ tasks:
 
   test-go:
     cmds:
-      - go test ./internal/...
+      - go test ./cmd/... ./internal/...
 
   lint:
     desc: Typecheck + ESLint + go vet
     cmds:
+      # generates the LayoutProps types that tsc needs
+      - npx next typegen
       - npx tsc --noEmit
       - npx eslint src
-      - go vet ./internal/...
+      - go vet ./cmd/... ./internal/...
 
   check:
     desc: Everything CI should run
@@ -100,4 +121,6 @@ tasks:
   clean:
     desc: Remove build output
     cmds:
-      - rm -rf .next
+      - rm -rf .next out bin internal/web/dist
+      - mkdir -p internal/web/dist
+      - touch internal/web/dist/.gitkeep

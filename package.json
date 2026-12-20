@@ -5,9 +5,8 @@
   "scripts": {
     "dev": "next dev -p 9000",
     "build": "next build",
-    "start": "next start -p 9000",
     "lint": "eslint",
-    "test:go": "go test ./internal/..."
+    "test:go": "go test ./cmd/... ./internal/..."
   },
   "dependencies": {
     "clsx": "^2.1.1",
@@ -19,13 +18,15 @@
     "swr": "^2.5.1"
   },
   "devDependencies": {
+    "@next/eslint-plugin-next": "16.5.3",
     "@tailwindcss/turbopack": "4.3.3",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "eslint": "^9.39.5",
-    "eslint-config-next": "16.5.3",
+    "eslint": "^10",
+    "eslint-plugin-react-hooks": "^7.1.1",
     "tailwindcss": "4.3.3",
-    "typescript": "^5"
+    "typescript": "^5",
+    "typescript-eslint": "^8.76.0"
   }
 }

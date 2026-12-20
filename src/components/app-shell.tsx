@@ -1,11 +1,12 @@
 "use client";
 
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 import useSWR from "swr";
 import { Bug, ChartColumn, FolderKanban, LayoutGrid, Menu, MessageSquareText, Moon, Rocket, Sun, X, type LucideIcon } from "lucide-react";
 import { compact } from "@/lib/format";
+import { projectHref, type ProjectSection } from "@/lib/routes";
 import type { ProjectSummary } from "@/lib/types";
 import { useLiveStatus } from "./providers";
 import { PlatformIcon } from "./platform-icon";
@@ -42,6 +43,7 @@ function Brand() {
 
 function SidebarNav() {
   const pathname = usePathname();
+  const openId = useSearchParams().get("id");
   const { data } = useSWR<{ projects: ProjectSummary[] }>("/api/v1/projects");
   const projects = data?.projects ?? [];
 
@@ -55,13 +57,12 @@ function SidebarNav() {
       </div>
       {projects.length === 0 && <p className="px-2 text-xs text-[#a28fb3]">No projects yet</p>}
       {projects.map((p) => {
-        const href = `/projects/${encodeURIComponent(p.projectId)}`;
-        const open = pathname === href || pathname.startsWith(href + "/");
+        const open = pathname.startsWith("/project") && openId === p.projectId;
         return (
           <div key={p.projectId}>
             <NavItem
-              href={href}
-              active={pathname === href}
+              href={projectHref(p.projectId)}
+              active={open && pathname === "/project"}
               icon={<PlatformIcon platform={p.platform} className="size-4" />}
               badge={compact(p.issues)}
             >
@@ -70,7 +71,7 @@ function SidebarNav() {
             {open && (
               <div className="mb-1 ml-4 border-l border-white/10 pl-2">
                 {PROJECT_SECTIONS.map(([slug, label, Icon]) => (
-                  <NavItem key={slug} href={`${href}/${slug}`} active={pathname === `${href}/${slug}`} icon={<Icon className="size-3.5" />}>
+                  <NavItem key={slug} href={projectHref(p.projectId, slug)} active={pathname === `/project/${slug}`} icon={<Icon className="size-3.5" />}>
                     {label}
                   </NavItem>
                 ))}
@@ -84,7 +85,7 @@ function SidebarNav() {
 }
 
 // Per-project sections other than the issue stream, as in Sentry's sidebar.
-const PROJECT_SECTIONS: [string, string, LucideIcon][] = [
+const PROJECT_SECTIONS: [ProjectSection, string, LucideIcon][] = [
   ["releases", "Releases", Rocket],
   ["feedback", "User Feedback", MessageSquareText],
   ["stats", "Stats", ChartColumn],

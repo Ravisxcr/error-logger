@@ -3,10 +3,8 @@
 // rows found through sentry_grouphash, occurrences are sentry_message rows,
 // and users, tags, releases, environments and activity have Sentry's tables.
 //
-// SQLite (pure Go, no CGO) is used because Next.js runs each Go route as its
-// own process in development, so state must live where every process can see
-// it. A revision counter in sentry_option lets the live-update stream notice
-// writes made by any process.
+// SQLite is pure Go (no CGO), so the server stays a single executable. A
+// revision counter in sentry_option lets the live-update stream notice writes.
 package store
 
 import (

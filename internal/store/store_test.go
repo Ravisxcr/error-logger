@@ -445,8 +445,8 @@ func TestBase32MatchesSentry(t *testing.T) {
 	}
 }
 
-// The store must not leave -wal/-shm files behind: Next.js kills Go route
-// processes without closing them, so anything not cleaned up per write lingers.
+// The store must not leave -wal/-shm files behind: a killed server does not
+// close its connections, so anything not cleaned up per write lingers.
 func TestNoSidecarFiles(t *testing.T) {
 	dir := t.TempDir()
 	s, err := Open(dir, Options{})

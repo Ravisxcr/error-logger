@@ -2,7 +2,7 @@
 
 A fast, local, **Sentry-compatible** error ingestion server and dashboard for development. Point any official Sentry SDK at it by changing the DSN. You don't need a sentry.io account or an internet connection.
 
-v2 rewrites [error-logger](https://github.com/Ravisxcr/error-logger) as a single **Next.js 16** app whose server endpoints are **Go route handlers** (`route.go`, Next.js' experimental Go runtime). The dashboard is React. Ingestion, grouping and storage are Go.
+v2 rewrites [error-logger](https://github.com/Ravisxcr/error-logger). Ingestion, grouping and storage are Go. The dashboard is React, built with **Next.js 16** as a static export and embedded in the Go server, so the whole app is **one executable**.
 
 ## ✨ What's new compared with v1
 
@@ -24,18 +24,20 @@ The things that already worked are unchanged: the envelope and legacy store endp
 
 ## 🚀 Getting started
 
-Requirements: **Node.js 20+** and **Go 1.26+** on `PATH`. Go is needed for `next dev` and `next build`, but not to run a build.
+Building needs **Node.js 20+**, **Go 1.26+** and [Task](https://taskfile.dev). The built executable needs none of them.
 
 ```sh
-npm install
-npm run dev        # http://localhost:9000, hot reload for TSX and Go
+task install
+task build      # bin/error-logger (.exe on Windows), dashboard included
+task start      # http://localhost:9000
 ```
 
-Production:
+Copy `bin/error-logger` anywhere and run it. It keeps its data in `./data`, relative to the folder you run it from. To build for another platform, set `GOOS` and `GOARCH`, for example `GOOS=linux GOARCH=amd64 task build`.
+
+Development:
 
 ```sh
-npm run build      # compiles every route.go into one executable
-npm start          # http://localhost:9000
+task dev        # UI with hot reload on :9000, Go API on :9001; restart to pick up Go changes
 ```
 
 Docker:
@@ -60,7 +62,8 @@ Configuration comes from environment variables. An `ERROR_LOGGER_`-prefixed name
 
 | Variable | Default | Description |
 |---|---|---|
-| `PORT` | `9000` | Port (via `next start -p` / `PORT` in Docker) |
+| `PORT` | `9000` | Port |
+| `ADDR` | `:9000` | Full listen address, such as `127.0.0.1:9000`; overrides `PORT` |
 | `DATA_DIR` | `data` | Directory for `error-logger.db` |
 | `CAPACITY` | `1000` | Issues retained; the least recently seen are evicted first |
 | `EVENTS_PER_ISSUE` | `100` | Occurrence history kept per issue |
@@ -70,32 +73,29 @@ Configuration comes from environment variables. An `ERROR_LOGGER_`-prefixed name
 ## 🧱 Architecture
 
 ```text
-src/app/
+cmd/server/                               The executable: ingest, API and dashboard
+src/app/                                  Dashboard pages (static export)
 ├── page.tsx                              Projects overview
-├── projects/[projectId]/page.tsx         Issue list (search and filters)
-├── issues/[issueId]/page.tsx             Issue detail
-└── api/
-    ├── [projectId]/envelope/route.go     ← Sentry SDKs POST here
-    ├── [projectId]/store/route.go        ← legacy store endpoint
-    ├── [projectId]/{security,minidump,user-feedback}/route.go   (acknowledged and ignored)
-    └── v1/                               Dashboard JSON API (Go)
-        ├── meta, projects, projects/delete, projects/[projectId]/issues
-        ├── issues/[issueId], issues/delete
-        └── stream                        Server-Sent Events
-internal/                                 Go packages shared by the routes (unit tested)
+├── project/page.tsx                      Issue list, /project?id= (search and filters)
+├── project/{releases,feedback,stats}/    Per-project sections
+└── issue/page.tsx                        Issue detail, /issue?id=
+internal/                                 Go packages (unit tested)
 ├── sentry/    event schema and envelope parser
 ├── store/     GORM models of Sentry's tables, ingest pipeline, queries, retention
 ├── ingest/    ingestion handlers
 ├── api/       dashboard API and SSE stream
 ├── console/   colored terminal output
-└── app/       per-process wiring and env config
+├── web/       embeds and serves the dashboard export
+└── app/       routes, wiring and env config
 src/components, src/lib                   React UI
 demo/{python,node,go}                     SDK demo clients
 ```
 
-Each `route.go` is a one-line delegate to a handler in `internal/`, so the logic can be tested with plain `go test`.
+Sentry SDKs POST to `/api/{id}/envelope/` (or the legacy `/api/{id}/store/`); the dashboard reads the JSON API under `/api/v1/`. The routes are listed in [internal/app/routes.go](internal/app/routes.go).
 
-**Why SQLite?** `next dev` runs **each Go route as its own process** (in production they share one executable). An in-memory buffer like v1's would not be visible from the ingest route to the dashboard routes. SQLite gives every process one consistent store. It runs in rollback-journal mode rather than WAL: Next.js kills route processes without closing their connections, and WAL would leave `-wal`/`-shm` files (holding uncheckpointed data) in `data/`. A database left in WAL mode by an older version is checkpointed and converted on open. The SSE route watches a revision counter that every write increments, so live updates work whichever process did the write.
+Project and issue IDs are in the query string because a static export can't pre-build a page for an ID that doesn't exist yet.
+
+**Why SQLite?** It is pure Go (no CGO), so the server stays a single executable. It runs in rollback-journal mode, and a database left in WAL mode by an older version is converted on open. The SSE stream watches a revision counter that every write increments.
 
 ### Data model
 
@@ -141,8 +141,6 @@ task demo-node   # or demo-python / demo-go, against a running server
 task test-sdks   # all three SDK demos against a containerised server
 ```
 
-> In `next dev`, Go route requests carry roughly 0.5 s of dev-server overhead each (production takes about 20 ms). Short-lived scripts should flush with a generous timeout. The demos use 10 s.
-
 ## ⚠️ Scope
 
-This is a **dev-time inbox**, not a production Sentry replacement. It has no authentication and no rate limiting. Like Sentry, only `event` and `transaction` items become issues. Attachments are stored with their event, user reports and feedback appear on the issue and on the project's **User Feedback** page, sessions feed **Releases** (crash-free sessions and users), and every item is counted by outcome on **Stats**, including what the SDK dropped (client reports). Profiles, replays, check-ins, spans and logs are acknowledged and counted as filtered, but not stored. Sessions and outcomes are kept for 90 days. The Go route runtime is an **experimental** Next.js feature.
+This is a **dev-time inbox**, not a production Sentry replacement. It has no authentication and no rate limiting. Like Sentry, only `event` and `transaction` items become issues. Attachments are stored with their event, user reports and feedback appear on the issue and on the project's **User Feedback** page, sessions feed **Releases** (crash-free sessions and users), and every item is counted by outcome on **Stats**, including what the SDK dropped (client reports). Profiles, replays, check-ins, spans and logs are acknowledged and counted as filtered, but not stored. Sessions and outcomes are kept for 90 days.
