@@ -2,6 +2,8 @@
 
 /* Dark mode follows the data-theme attribute set by the theme script. */
 @custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
+/* The desktop sidebar ([data-rail]) when collapsed to icons; the mobile drawer is unaffected. */
+@custom-variant rail (&:where([data-sidebar="collapsed"] [data-rail], [data-sidebar="collapsed"] [data-rail] *));
 
 /*
  * Issue-tracker palette: purple accent, warm grays, dense bordered panels.

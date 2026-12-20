@@ -8,8 +8,8 @@ export const metadata: Metadata = {
   description: "Local, Sentry-compatible error inbox for development.",
 };
 
-// Runs before first paint so the stored/system theme never flashes.
-const themeScript = `(function(){try{var t=localStorage.getItem("theme");if(!t){t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"}document.documentElement.dataset.theme=t}catch(e){document.documentElement.dataset.theme="light"}})()`;
+// Runs before first paint so the stored theme and sidebar state never flash.
+const themeScript = `(function(){try{var t=localStorage.getItem("theme");if(!t){t=matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light"}document.documentElement.dataset.theme=t;if(localStorage.getItem("sidebar")==="collapsed")document.documentElement.dataset.sidebar="collapsed"}catch(e){document.documentElement.dataset.theme="light"}})()`;
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (

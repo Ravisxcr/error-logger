@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import { Suspense, useEffect, useState } from "react";
 import useSWR from "swr";
-import { Bug, ChartColumn, FolderKanban, LayoutGrid, Menu, MessageSquareText, Moon, Rocket, Sun, X, type LucideIcon } from "lucide-react";
+import { Bug, ChartColumn, FolderKanban, LayoutGrid, Menu, MessageSquareText, Moon, PanelLeftClose, PanelLeftOpen, Rocket, Sun, X, type LucideIcon } from "lucide-react";
 import { compact } from "@/lib/format";
 import { projectHref, type ProjectSection } from "@/lib/routes";
 import type { ProjectSummary } from "@/lib/types";
@@ -15,7 +15,7 @@ import { cx } from "./ui";
 export function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="flex min-h-screen">
-      <aside className="sticky top-0 hidden h-screen w-60 shrink-0 flex-col bg-[linear-gradient(294deg,#2f1937_35%,#452650_62%,#52305c_100%)] text-[#cfc2db] lg:flex">
+      <aside data-rail className="sticky top-0 hidden h-screen w-60 rail:w-14 shrink-0 flex-col bg-[linear-gradient(294deg,#2f1937_35%,#452650_62%,#52305c_100%)] text-[#cfc2db] lg:flex">
         <Brand />
         <Suspense>
           <SidebarNav />
@@ -32,11 +32,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
 function Brand() {
   return (
-    <Link href="/" className="flex h-16 shrink-0 items-center gap-2.5 px-5 text-[15px] font-semibold text-white">
+    <Link href="/" className="flex h-16 shrink-0 items-center gap-2.5 px-5 text-[15px] font-semibold text-white rail:justify-center rail:px-0" title="Error Logger">
       <span className="flex size-8 items-center justify-center rounded-lg bg-white/12 ring-1 ring-white/15">
         <Bug className="size-[18px]" />
       </span>
-      Error Logger
+      <span className="rail:sr-only">Error Logger</span>
     </Link>
   );
 }
@@ -52,10 +52,10 @@ function SidebarNav() {
       <NavItem href="/" active={pathname === "/"} icon={<LayoutGrid className="size-4" />}>
         Projects
       </NavItem>
-      <div className="mt-6 mb-2 flex items-center gap-1.5 px-2 text-[11px] font-semibold tracking-wider text-[#a28fb3] uppercase">
-        <FolderKanban className="size-3.5" /> Issues by project
+      <div className="mt-6 mb-2 flex items-center gap-1.5 px-2 text-[11px] font-semibold tracking-wider text-[#a28fb3] uppercase rail:justify-center rail:px-0" title="Issues by project">
+        <FolderKanban className="size-3.5" /> <span className="rail:sr-only">Issues by project</span>
       </div>
-      {projects.length === 0 && <p className="px-2 text-xs text-[#a28fb3]">No projects yet</p>}
+      {projects.length === 0 && <p className="px-2 text-xs text-[#a28fb3] rail:hidden">No projects yet</p>}
       {projects.map((p) => {
         const open = pathname.startsWith("/project") && openId === p.projectId;
         return (
@@ -65,13 +65,14 @@ function SidebarNav() {
               active={open && pathname === "/project"}
               icon={<PlatformIcon platform={p.platform} className="size-4" />}
               badge={compact(p.issues)}
+              title={`Project ${p.projectId}`}
             >
               Project {p.projectId}
             </NavItem>
             {open && (
-              <div className="mb-1 ml-4 border-l border-white/10 pl-2">
+              <div className="mb-1 ml-4 border-l border-white/10 pl-2 rail:ml-0 rail:border-l-0 rail:pl-0">
                 {PROJECT_SECTIONS.map(([slug, label, Icon]) => (
-                  <NavItem key={slug} href={projectHref(p.projectId, slug)} active={pathname === `/project/${slug}`} icon={<Icon className="size-3.5" />}>
+                  <NavItem key={slug} href={projectHref(p.projectId, slug)} active={pathname === `/project/${slug}`} icon={<Icon className="size-3.5" />} title={label}>
                     {label}
                   </NavItem>
                 ))}
@@ -96,26 +97,30 @@ function NavItem({
   active,
   icon,
   badge,
+  title,
   children,
 }: {
   href: string;
   active: boolean;
   icon: React.ReactNode;
   badge?: string;
+  /** Tooltip; defaults to the label when it is plain text. */
+  title?: string;
   children: React.ReactNode;
 }) {
   return (
     <Link
       href={href}
+      title={title ?? (typeof children === "string" ? children : undefined)}
       className={cx(
-        "relative mb-0.5 flex h-9 items-center gap-2.5 rounded-md px-2 text-sm transition-colors",
+        "relative mb-0.5 flex h-9 items-center gap-2.5 rounded-md px-2 text-sm transition-colors rail:justify-center rail:gap-0 rail:px-0",
         active ? "bg-white/12 font-medium text-white" : "hover:bg-white/6 hover:text-white",
       )}
     >
       {active && <span className="absolute top-1.5 bottom-1.5 -left-3 w-1 rounded-r bg-[#a796f7]" />}
       {icon}
-      <span className="truncate">{children}</span>
-      {badge && <span className="ml-auto rounded-full bg-white/10 px-1.5 text-[11px] text-[#dccfe7] tabular-nums">{badge}</span>}
+      <span className="truncate rail:sr-only">{children}</span>
+      {badge && <span className="ml-auto rounded-full bg-white/10 px-1.5 text-[11px] text-[#dccfe7] tabular-nums rail:hidden">{badge}</span>}
     </Link>
   );
 }
@@ -123,11 +128,38 @@ function NavItem({
 function SidebarFooter() {
   return (
     <div className="space-y-1 border-t border-white/10 p-3">
-      <div className="flex items-center gap-1">
+      <div className="flex items-center gap-1 rail:flex-col">
         <LiveIndicator />
-        <ThemeToggle className="ml-auto text-[#cfc2db] hover:bg-white/10 hover:text-white" />
+        <ThemeToggle className="ml-auto text-[#cfc2db] hover:bg-white/10 hover:text-white rail:ml-0" />
+        <SidebarToggle />
       </div>
     </div>
+  );
+}
+
+// The state lives on <html>, like the theme, so it is applied before first paint.
+function SidebarToggle() {
+  const toggle = () => {
+    const root = document.documentElement;
+    const collapse = root.dataset.sidebar !== "collapsed";
+    if (collapse) root.dataset.sidebar = "collapsed";
+    else delete root.dataset.sidebar;
+    try {
+      localStorage.setItem("sidebar", collapse ? "collapsed" : "expanded");
+    } catch {}
+  };
+  return (
+    <button
+      type="button"
+      onClick={toggle}
+      aria-label="Toggle sidebar"
+      title="Toggle sidebar"
+      // Hidden in the mobile drawer, which has its own close button.
+      className="hidden size-7 items-center justify-center rounded-md hover:bg-white/10 hover:text-white lg:flex [[role=dialog]_&]:hidden"
+    >
+      <PanelLeftClose className="size-4 rail:hidden" />
+      <PanelLeftOpen className="hidden size-4 rail:block" />
+    </button>
   );
 }
 
@@ -203,14 +235,14 @@ function LiveIndicator() {
   const color = { live: "bg-[#2ba185]", connecting: "bg-[#f5b000]", offline: "bg-[#e03e2f]" }[status];
   return (
     <span
-      className="inline-flex items-center gap-2 rounded-md px-2 py-1 text-xs"
+      className="inline-flex items-center gap-2 rounded-md px-2 py-1 text-xs rail:gap-0"
       title={status === "live" ? "Receiving updates in real time" : "Waiting for the live update stream"}
     >
       <span className="relative flex size-2">
         {status === "live" && <span className={cx("animate-pulse-ring absolute inset-0 rounded-full", color)} />}
         <span className={cx("relative size-2 rounded-full", color)} />
       </span>
-      {label}
+      <span className="rail:sr-only">{label}</span>
     </span>
   );
 }
