@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { Fragment, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import useSWR from "swr";
 import {
@@ -44,7 +45,6 @@ import {
   Server,
   ShieldCheck,
   Smartphone,
-  Tag,
   Tags,
   TriangleAlert,
   Trash2,
@@ -432,12 +432,6 @@ function EventBody({ event, attachments }: { event: SentryEvent; attachments: At
 
 function Sidebar({ data, event }: { data: IssueDetail; event: SentryEvent | null }) {
   const { issue } = data;
-  // Sentry lists the derived tags first, then the SDK's own tags.
-  const order = ["level", "environment", "release", "user", "url", "browser", "os", "runtime", "device", "server_name"];
-  const tags = [...data.tags].sort((a, b) => {
-    const ia = order.indexOf(a.key), ib = order.indexOf(b.key);
-    return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib) || a.key.localeCompare(b.key);
-  });
   const user = (
     [
       [Fingerprint, "id", event?.user?.id],
@@ -489,25 +483,7 @@ function Sidebar({ data, event }: { data: IssueDetail; event: SentryEvent | null
         </Panel>
       )}
 
-      {tags.length > 0 && (
-        <Panel icon={<Tags />} title={`Tags · ${tags.length}`} bodyClassName="space-y-3 p-4">
-          {tags.map((t) => {
-            const TagIcon = TAG_ICONS[t.key] ?? Tag;
-            return (
-            <div key={t.key}>
-              <div className="mb-1 flex items-baseline justify-between text-xs">
-                <span className="flex items-center gap-1.5 font-semibold text-fg-2">
-                  <TagIcon className="size-3 text-muted" />
-                  {t.key}
-                </span>
-                {t.uniqueValues > 1 && <span className="text-muted">{t.uniqueValues} values</span>}
-              </div>
-              <TagBar summary={t} />
-            </div>
-            );
-          })}
-        </Panel>
-      )}
+      {data.tags.length > 0 && <TagsPanel tags={data.tags} />}
 
       {env.length > 0 && (
         <Panel icon={<Server />} title="Environment" bodyClassName="divide-y divide-border">
@@ -549,40 +525,76 @@ function Sidebar({ data, event }: { data: IssueDetail; event: SentryEvent | null
   );
 }
 
-const TAG_ICONS: Record<string, LucideIcon> = {
-  level: TriangleAlert,
-  environment: Layers,
-  release: Rocket,
-  user: User,
-  url: Globe,
-  browser: Globe,
-  os: Monitor,
-  runtime: Cpu,
-  device: Smartphone,
-  server_name: Server,
-};
-
-/** Stacked distribution bar of a tag's top values, Sentry-style. */
+// As in Sentry: a preview of four tags, one row each, and the rest on demand.
+const PREVIEW_TAGS = ["transaction", "url", "user", "release", "environment"];
 const TAG_COLORS = ["bg-[#6c5fc7]", "bg-[#9a8fe0]", "bg-[#c2b9ef]", "bg-[#dcd6f7]", "bg-[#ebe7fb]"];
 
+/** "<1%" for a sliver, and never "100%" while there are other values. */
+function share(count: number, total: number, only: boolean) {
+  const pct = (count / total) * 100;
+  if (pct < 0.5) return "<1%";
+  return !only && Math.round(pct) >= 100 ? ">99%" : `${Math.round(pct)}%`;
+}
+
+function TagsPanel({ tags }: { tags: IssueDetail["tags"] }) {
+  const [all, setAll] = useState(false);
+  const rank = (key: string) => (PREVIEW_TAGS.includes(key) ? PREVIEW_TAGS.indexOf(key) : PREVIEW_TAGS.length);
+  const sorted = [...tags].sort((a, b) => rank(a.key) - rank(b.key) || a.key.localeCompare(b.key));
+  return (
+    <Panel icon={<Tags />} title={`Tags · ${tags.length}`} bodyClassName="p-4 text-xs">
+      {all ? (
+        <div className="space-y-3">
+          {sorted.map((t) => (
+            <TagValues key={t.key} summary={t} />
+          ))}
+        </div>
+      ) : (
+        <div className="grid grid-cols-[minmax(0,auto)_30%_min-content_minmax(0,1fr)] items-center gap-x-2 gap-y-1.5">
+          {sorted.slice(0, 4).map((t) => (
+            <Fragment key={t.key}>
+              <span className="truncate font-semibold text-fg-2">{t.key}</span>
+              <TagBar summary={t} />
+              <span className="text-right text-muted tabular-nums">{share(t.topValues[0]?.count ?? 0, t.totalValues, t.uniqueValues <= 1)}</span>
+              <span className="truncate text-fg-2" title={t.topValues[0]?.value}>
+                {t.topValues[0]?.value}
+              </span>
+            </Fragment>
+          ))}
+        </div>
+      )}
+      <button type="button" onClick={() => setAll(!all)} className="mt-3 text-link hover:underline">
+        {all ? "Show fewer tags" : "View all tags"}
+      </button>
+    </Panel>
+  );
+}
+
 function TagBar({ summary }: { summary: IssueDetail["tags"][number] }) {
-  const top = summary.topValues;
-  const other = summary.totalValues - top.reduce((a, v) => a + v.count, 0);
-  const pct = (n: number) => (n / summary.totalValues) * 100;
+  return (
+    <div className="flex h-2 overflow-hidden rounded-sm bg-border" role="img" aria-label="Tag distribution">
+      {summary.topValues.map((v, i) => (
+        <div key={v.value} className={cx("h-full", TAG_COLORS[i])} style={{ width: `${(v.count / summary.totalValues) * 100}%` }} title={`${v.value}: ${v.count}`} />
+      ))}
+    </div>
+  );
+}
+
+function TagValues({ summary }: { summary: IssueDetail["tags"][number] }) {
+  const shown = summary.topValues.slice(0, 3);
+  const other = summary.totalValues - shown.reduce((a, v) => a + v.count, 0);
+  const rows = other > 0 ? [...shown, { value: "Other", count: other }] : shown;
   return (
     <div>
-      <div className="flex h-6 overflow-hidden rounded border border-border bg-surface-2">
-        {top.map((v, i) => (
-          <div key={v.value} className={cx("h-full", TAG_COLORS[i])} style={{ width: `${pct(v.count)}%` }} title={`${v.value}: ${v.count}`} />
-        ))}
-        {other > 0 && <div className="h-full bg-border" style={{ width: `${pct(other)}%` }} title={`Other: ${other}`} />}
-      </div>
-      <div className="mt-1 flex items-baseline gap-2 text-xs">
-        <span className="min-w-0 truncate text-fg-2" title={top[0]?.value}>
-          {top[0]?.value}
-        </span>
-        <span className="ml-auto shrink-0 text-muted tabular-nums">{Math.round(pct(top[0]?.count ?? 0))}%</span>
-      </div>
+      <div className="mb-1 font-semibold text-fg-2">{summary.key}</div>
+      {rows.map((v) => (
+        <div key={v.value} className="flex items-center gap-2 py-0.5" title={`${v.count} of ${summary.totalValues} tagged events`}>
+          <span className="min-w-0 flex-1 truncate text-fg-2">{v.value}</span>
+          <span className="text-muted tabular-nums">{share(v.count, summary.totalValues, rows.length === 1)}</span>
+          <div className="h-3 w-11 shrink-0 overflow-hidden rounded-sm bg-surface-2">
+            <div className="h-full bg-border-strong" style={{ width: `${(v.count / summary.totalValues) * 100}%` }} />
+          </div>
+        </div>
+      ))}
     </div>
   );
 }
