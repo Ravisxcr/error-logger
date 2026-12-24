@@ -165,6 +165,26 @@ export function Kbd({ children }: { children: React.ReactNode }) {
   return <kbd className="rounded border border-border bg-surface-2 px-1.5 py-px font-mono text-[10px] text-muted">{children}</kbd>;
 }
 
+/** A labelled button that copies text produced lazily at click time. */
+export function CopyTextButton({ getText, label, className }: { getText: () => string; label: string; className?: string }) {
+  const [copied, setCopied] = useState(false);
+  return (
+    <Button
+      size="icon"
+      title={copied ? "Copied!" : label}
+      aria-label={label}
+      className={className}
+      onClick={async () => {
+        await navigator.clipboard.writeText(getText());
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      }}
+    >
+      {copied ? <Check className="size-3.5 text-emerald-500" /> : <Copy className="size-3.5" />}
+    </Button>
+  );
+}
+
 export function CopyButton({ text, label = "Copy", className }: { text: string; label?: string; className?: string }) {
   const [copied, setCopied] = useState(false);
   return (

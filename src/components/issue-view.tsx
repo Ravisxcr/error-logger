@@ -64,7 +64,8 @@ import { CodeBlock } from "./code-block";
 import { useConfirm } from "./confirm";
 import { PlatformIcon } from "./platform-icon";
 import { ExceptionView } from "./stacktrace";
-import { Age, Button, CopyButton, EmptyState, LevelBadge, Panel, RelativeTime, Skeleton, Sparkline, cx } from "./ui";
+import { issueToMarkdown } from "@/lib/markdown";
+import { Age, Button, CopyButton, CopyTextButton, EmptyState, LevelBadge, Panel, RelativeTime, Skeleton, Sparkline, cx } from "./ui";
 
 type Tab = "details" | "events" | "json";
 
@@ -153,6 +154,11 @@ export function IssueView() {
             <HeaderStat icon={Activity} label="Events" value={compact(issue.count)} />
             <HeaderStat icon={Users} label="Users" value={compact(issue.users)} />
             <div className="ml-2 flex items-center gap-1.5">
+              <CopyTextButton
+                getText={() => issueToMarkdown(data)}
+                label="Copy as Markdown (for AI assistants)"
+                className="size-8"
+              />
               {issue.status === "unresolved" ? (
                 <>
                   <Button variant="primary" onClick={() => setStatus("resolved")}>
