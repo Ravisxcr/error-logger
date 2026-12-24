@@ -83,6 +83,13 @@ tasks:
     cmds:
       - docker build -t {{.IMAGE}}:{{.VERSION}} -t {{.IMAGE}}:latest .
 
+  docker-push:
+    desc: Build and push the image to Docker Hub (needs `docker login`)
+    vars:
+      DOCKER_USER: '{{.DOCKER_USER | default "ravisxcr"}}'
+    cmds:
+      - docker buildx build --platform linux/amd64,linux/arm64 -t {{.DOCKER_USER}}/{{.IMAGE}}:{{.VERSION}} -t {{.DOCKER_USER}}/{{.IMAGE}}:latest --push .
+
   docker-up:
     desc: Run with Docker Compose (data persisted in ./data)
     cmds:
