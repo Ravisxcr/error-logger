@@ -21,6 +21,7 @@ COPY internal ./internal
 COPY --from=ui /app/out ./internal/web/dist
 RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     go build -trimpath -ldflags="-s -w" -o /error-logger ./cmd/server
+RUN mkdir /data
 
 # ---- Run ---------------------------------------------------------------------
 FROM alpine:3 AS runner
@@ -28,7 +29,7 @@ ENV PORT=9000 \
     DATA_DIR=/app/data
 WORKDIR /app
 COPY --from=server /error-logger ./
-RUN mkdir -p /app/data && chown 1000:1000 /app/data
+COPY --from=server --chown=1000:1000 /data /app/data
 
 USER 1000:1000
 EXPOSE 9000
