@@ -6,7 +6,8 @@ vars:
     sh: cat VERSION
   # ".exe" on Windows, or whatever GOOS asks for
   EXE:
-    sh: go env GOEXE
+    # tolerate a missing Go toolchain so docker-only tasks still work
+    sh: go env GOEXE 2>/dev/null || true
   BIN: bin/error-logger{{.EXE}}
 
 tasks:
